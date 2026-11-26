@@ -1,7 +1,7 @@
 import { createPresetStore, replaceText } from "./safe-data.js";
 import { createRegexStore, REGEX_SCOPES } from "./regex-data.js";
-import { clearJumpHighlight, highlightField, highlightMessage } from "./jump-highlight.js";
-import { centerFloatingWindow, positionFloatingWindow } from "./floating-window.js";
+import { centerJumpTarget, clearJumpHighlight, highlightField, highlightMessage } from "./jump-highlight.js";
+import { centerFloatingWindow, isCompactWindow, positionFloatingWindow } from "./floating-window.js";
 
 /* 酒馆第三方扩展：关键词搜索
  * 搜索范围：当前预设 / 世界书 / 当前角色卡 / 当前聊天 / 全部角色卡 / 全部聊天
@@ -569,8 +569,14 @@ const PANEL_HTML = `
         <label><input type="checkbox" data-scope="chat"> 当前聊天</label>
       </div>
       <div class="kwsearch-worldpick" hidden>
-        <i class="fa-solid fa-book" aria-hidden="true"></i>
-        <select class="kws-world-pick" aria-label="选择世界书"></select>
+        <button type="button" class="kws-btn kws-world-pick" aria-label="选择世界书" aria-expanded="false">
+          <i class="fa-solid fa-book" aria-hidden="true"></i><span class="kws-world-label"></span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+        </button>
+        <div class="kws-world-dropdown" role="group" aria-label="世界书列表" hidden>
+          <input type="search" class="kws-world-filter" aria-label="搜索世界书名称" placeholder="搜索世界书名称…" autocomplete="off" />
+          <div class="kws-world-options"></div>
+          <div class="kws-world-empty" role="status" hidden></div>
+        </div>
       </div>
       <div class="kwsearch-more-scopes" hidden>
         <div class="kwregex-heading"><span>全局搜索</span><span class="kwsearch-hint">角色与聊天需扫描磁盘</span></div>
@@ -1460,15 +1466,11 @@ function isVisible(el) {
     return !!el?.getClientRects().length && el.getBoundingClientRect().height > 0 && getComputedStyle(el).visibility === 'visible';
 }
 
-function scrollToTarget(el) {
-    el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
-}
-
 function revealMatchInField(field, match) {
     if (!match.panel.isConnected || !match.panel.hidden) return;
-    scrollToTarget(field);
     flash(field);
-    if (!highlightField(field, buildRegex(match.query, match.opts))) {
+    if (!highlightField(field, buildRegex(match.query, match.opts), { focus: !isCompactWindow() })) {
+        centerJumpTarget(field);
         kwToast('已定位，但正文已无匹配。请重新搜索。', 'info');
     }
 }
@@ -1515,9 +1517,9 @@ async function jumpChat({ mesid, title, location }, match) {
         return;
     }
     if (isVisible(message)) {
-        scrollToTarget(message);
         flash(message);
         if (highlightMessage(message, regex)) return;
+        centerJumpTarget(message);
     }
     // Markdown、宏或输出正则可能让原文命中不在渲染结果里；不进入编辑模式、不改原文。
     regex.lastIndex = 0;
@@ -1733,7 +1735,7 @@ function showTextViewer({ title, source, text, match, onEdit }) {
     mountFloatingPanel(viewer);
     const body = viewer.querySelector('.kwv-body');
     const first = body.querySelector('mark');
-    if (first) body.scrollTop = first.getBoundingClientRect().top - body.getBoundingClientRect().top - body.clientHeight / 4;
+    if (first) centerJumpTarget(first);
     viewer.querySelector('.kwv-close').focus({ preventScroll: true });
 }
 
@@ -1847,6 +1849,131 @@ function showRegexReplacementViewer({ title, target }, match) {
     } catch (error) { kwToast(error.message || '正则来源已变化，请重新搜索。', 'warning'); }
 }
 
+// 用面板内的按钮和搜索框选择世界书，筛选不会改变已选书名。
+function bindWorldPicker(panel, savedBook) {
+    const worldAll = panel.querySelector('[data-scope="world"]');
+    const worldOne = panel.querySelector('[data-scope="worldOne"]');
+    const row = panel.querySelector('.kwsearch-worldpick');
+    const picker = row.querySelector('.kws-world-pick');
+    const label = row.querySelector('.kws-world-label');
+    const dropdown = row.querySelector('.kws-world-dropdown');
+    const filter = row.querySelector('.kws-world-filter');
+    const list = row.querySelector('.kws-world-options');
+    const empty = row.querySelector('.kws-world-empty');
+    dropdown.id = `kwsearch-disclosure-${++kwDisclosureId}`;
+    picker.setAttribute('aria-controls', dropdown.id);
+    let names = [], opened;
+
+    const select = (name) => {
+        picker.value = name;
+        picker.title = name;
+        label.textContent = name || '没有可选的世界书';
+        picker.setAttribute('aria-label', name ? `选择世界书：${name}` : '选择世界书');
+    };
+    const refresh = () => {
+        names = getAllWorldNames();
+        const previous = picker.value || savedBook;
+        const current = getCurrentWorldBookName();
+        select(names.includes(previous) ? previous : names.includes(current) ? current : names[0] ?? '');
+    };
+    const render = () => {
+        const query = filter.value.trim().toLowerCase();
+        const options = names.filter(name => name.toLowerCase().includes(query)).map(name => {
+            const option = document.createElement('button');
+            option.type = 'button';
+            option.className = 'kws-btn kws-world-option';
+            option.value = name;
+            option.textContent = name;
+            option.setAttribute('aria-pressed', String(name === picker.value));
+            option.tabIndex = -1;
+            return option;
+        });
+        const tabStop = options.find(option => option.value === picker.value) ?? options[0];
+        if (tabStop) tabStop.tabIndex = 0;
+        list.replaceChildren(...options);
+        list.scrollTop = 0;
+        empty.hidden = options.length > 0;
+        empty.textContent = empty.hidden ? '' : names.length ? '没有匹配的世界书' : '没有可选的世界书';
+    };
+    const close = () => {
+        opened?.abort();
+        opened = null;
+        dropdown.hidden = true;
+        picker.setAttribute('aria-expanded', 'false');
+    };
+    const open = (focusFilter) => {
+        refresh();
+        filter.value = '';
+        render();
+        dropdown.hidden = false;
+        picker.setAttribute('aria-expanded', 'true');
+        revealInWorkspace(row);
+        if (focusFilter) filter.focus({ preventScroll: true });
+        opened = new AbortController();
+        const { signal } = opened;
+        document.addEventListener('click', event => {
+            if (!row.contains(event.target)) close();
+        }, { signal });
+        window.visualViewport?.addEventListener('resize', () => {
+            if (document.activeElement === filter) revealInWorkspace(filter, 30);
+        }, { signal });
+    };
+    const returnToPicker = () => {
+        close();
+        revealInWorkspace(picker);
+        picker.focus({ preventScroll: true });
+    };
+    const choose = (option) => {
+        select(option.value);
+        savedBook = option.value;
+        returnToPicker();
+    };
+    picker.addEventListener('click', event => {
+        if (opened) close();
+        else open(!isCompactWindow() || event.detail === 0);
+    });
+    filter.addEventListener('input', render);
+    list.addEventListener('click', event => {
+        const option = event.target.closest('.kws-world-option');
+        if (option) choose(option);
+    });
+    row.addEventListener('keydown', event => {
+        if (event.isComposing) return;
+        if (event.key === 'Escape' && opened) {
+            closeOnEscape(event, returnToPicker);
+        } else if (event.key === 'Enter' && event.target === filter) {
+            event.preventDefault();
+            const option = list.querySelector('.kws-world-option');
+            if (option) choose(option);
+        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            if (!opened) open(false);
+            const options = Array.from(list.children);
+            const current = options.indexOf(event.target);
+            const next = event.key === 'ArrowDown' ? current + 1 : current < 0 ? options.length - 1 : current - 1;
+            const option = options[next];
+            if (option) {
+                options.forEach(el => { el.tabIndex = el === option ? 0 : -1; });
+                option.focus();
+            } else if (current <= 0) filter.focus({ preventScroll: true });
+        }
+    });
+    const sync = () => {
+        row.hidden = !worldOne.checked;
+        if (worldOne.checked) {
+            worldAll.checked = false;
+            refresh();
+        } else close();
+    };
+    worldOne.addEventListener('change', sync);
+    worldAll.addEventListener('change', () => {
+        if (worldAll.checked) worldOne.checked = false;
+        sync();
+    });
+    sync();
+    return close;
+}
+
 function buildPanel(prefill) {
     const tmp = document.createElement('div');
     tmp.innerHTML = PANEL_HTML.trim();
@@ -1931,7 +2058,7 @@ function buildPanel(prefill) {
         if (open) {
             const field = panel.querySelector('.kws-replace');
             revealInWorkspace(field, 24);
-            if (window.matchMedia('(pointer: fine)').matches) field.focus({ preventScroll: true });
+            if (!isCompactWindow()) field.focus({ preventScroll: true });
         }
     });
     panel.querySelector('.kws-replace-go').addEventListener('click', () => startReplaceFlow(panel));
@@ -1939,32 +2066,7 @@ function buildPanel(prefill) {
         if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); startReplaceFlow(panel); }
     });
 
-    // 指定世界书：勾选后显示下拉、填充书名
-    const worldAll = panel.querySelector('[data-scope="world"]');
-    const worldOne = panel.querySelector('[data-scope="worldOne"]');
-    const worldPickRow = panel.querySelector('.kwsearch-worldpick');
-    const worldPick = panel.querySelector('.kws-world-pick');
-    const populateWorldPick = () => {
-        const names = getAllWorldNames();
-        const prev = worldPick.value || last?.scopes?.worldOneBook;
-        worldPick.innerHTML = names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
-        const cur = getCurrentWorldBookName();
-        if (prev && names.includes(prev)) worldPick.value = prev;
-        else if (cur && names.includes(cur)) worldPick.value = cur;
-    };
-    const syncWorldPick = () => {
-        worldPickRow.hidden = !worldOne.checked;
-        if (worldOne.checked) {
-            worldAll.checked = false;
-            populateWorldPick();
-        }
-    };
-    worldOne.addEventListener('change', syncWorldPick);
-    worldAll.addEventListener('change', () => {
-        if (worldAll.checked) worldOne.checked = false;
-        syncWorldPick();
-    });
-    syncWorldPick();
+    const closeWorldPicker = bindWorldPicker(panel, last?.scopes?.worldOneBook);
 
     // 分类标签卡筛选
     panel.querySelector('.kwsearch-tabs').addEventListener('click', (e) => {
@@ -1972,12 +2074,12 @@ function buildPanel(prefill) {
         if (t) applyTab(panel, t.dataset.cat);
     });
 
-    return panel;
+    return { panel, closeWorldPicker };
 }
 
 function openSearchWindow(prefill) {
     if (!kwSearchWindow) {
-        const panel = buildPanel(prefill);
+        const { panel, closeWorldPicker } = buildPanel(prefill);
         const movement = mountFloatingPanel(panel);
         const ball = document.createElement('button');
         ball.type = 'button';
@@ -1998,12 +2100,13 @@ function openSearchWindow(prefill) {
             ball.remove();
             panel.hidden = false;
             movement.sync();
-            const focus = window.matchMedia('(pointer: coarse)').matches ? minimizeButton : input;
+            const focus = isCompactWindow() ? minimizeButton : input;
             focus.focus({ preventScroll: true });
         };
         const minimize = (focusBall = true) => {
             if (panel.hidden) return;
             movement.endDrag();
+            closeWorldPicker();
             panel.hidden = true;
             ball.dataset.mode = panel.dataset.mode;
             document.body.append(ball);
@@ -2013,6 +2116,7 @@ function openSearchWindow(prefill) {
         const close = () => {
             clearJumpHighlight();
             if (kwViewer) closePanel(kwViewer);
+            closeWorldPicker();
             movement.dispose();
             ballMovement.dispose();
             kwFloatingWindows.delete(panel);

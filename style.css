@@ -144,7 +144,7 @@
   .kwsearch-panel { --kw-viewport-height: 100dvh; }
 }
 
-/* 桌面保持紧凑；触屏仍按浮窗脚本提供的可视区域（含软键盘）自适应。 */
+/* 桌面浮窗的高度限制；移动全屏样式见下方。 */
 @media (pointer: fine) {
   .kwsearch-panel {
     max-height: min(var(--kw-desktop-cap, 560px), calc(var(--kw-viewport-height) * .78), var(--kw-available-height));
@@ -422,7 +422,7 @@
   background: var(--kw-bar);
 }
 
-.kwsearch-panel :is(.kws-input, .kws-replace, .kws-world-pick) {
+.kwsearch-panel :is(.kws-input, .kws-replace, .kws-world-filter) {
   flex: 1 1 132px;
   min-width: 0;
   min-height: var(--kw-control-height);
@@ -436,12 +436,10 @@
 }
 
 .kwsearch-panel .kws-input { width: 100%; height: 100%; padding-inline: 11px 36px; }
-.kwsearch-panel :is(.kws-input, .kws-replace)::placeholder { color: var(--kw-muted); opacity: 1; }
+.kwsearch-panel :is(.kws-input, .kws-replace, .kws-world-filter)::placeholder { color: var(--kw-muted); opacity: 1; }
 .kwsearch-query > .kws-btn, .kwsearch-panel .kws-input { min-height: 38px; }
 .kwsearch-panel .kws-go { min-width: 62px; }
 .kwsearch-panel .kws-replace-go { background: var(--kw-selected); border-color: var(--kw-accent-line); color: var(--kw-accent-ink); }
-.kwsearch-panel .kws-world-pick { appearance: auto; cursor: pointer; }
-.kwsearch-panel .kws-world-pick option { background: var(--kw-field); color: var(--kw-ink); }
 
 /* 最近记录只占一行；长记录和多个记录可横向滚动。 */
 .kwsearch-history,
@@ -499,8 +497,7 @@
 
 .kwsearch-scope-head,
 .kwregex-heading,
-.kwsearch-match,
-.kwsearch-worldpick {
+.kwsearch-match {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -561,7 +558,48 @@
   padding-top: 8px;
   border-top: 1px solid var(--kw-line);
 }
-.kwsearch-worldpick { gap: 8px; color: var(--kw-muted); }
+.kwsearch-worldpick { display: grid; gap: 5px; }
+.kwsearch-panel .kws-world-pick {
+  justify-content: flex-start;
+  width: 100%;
+  min-width: 0;
+  border-color: var(--kw-stroke);
+}
+.kws-world-label { flex: 1; min-width: 0; overflow: hidden; text-align: start; text-overflow: ellipsis; }
+.kws-world-pick .fa-chevron-down { font-size: 9px; }
+.kws-world-pick[aria-expanded="true"] .fa-chevron-down { transform: rotate(180deg); }
+.kws-world-dropdown {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 6px;
+  border: 1px solid var(--kw-line);
+  border-radius: var(--kw-radius-control);
+  background: var(--kw-surface);
+}
+.kwsearch-panel .kws-world-filter { width: 100%; }
+.kws-world-options {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  max-height: clamp(52px, calc(var(--kw-viewport-height) * .30), 168px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--kw-stroke) transparent;
+}
+.kwsearch-panel .kws-world-option {
+  justify-content: flex-start;
+  min-width: 0;
+  min-height: 28px;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.kwsearch-panel .kws-world-option:focus-visible { outline-offset: -2px; }
+.kws-world-empty { padding: 4px 8px; color: var(--kw-muted); font-size: 12px; }
 .kwsearch-regex-scopes { background: var(--kw-surface); }
 .kwregex-heading { font-size: 12px; font-weight: 650; }
 .kwregex-heading .kwsearch-hint { font-weight: 400; }
@@ -741,25 +779,41 @@
 .kwv-body:focus-visible { outline: 2px solid var(--kw-focus); outline-offset: -3px; }
 .kwv-empty { color: var(--kw-muted); }
 
-/* 在原生编辑框的背景上标记命中，不遮挡文字、光标或滚动条。 */
-.kwsearch-field-painted { background: var(--kwsearch-field-background) !important; }
-
-/* 跳转使用独立选区/高亮，不改变酒馆原本文字或主题。 */
-::highlight(kwsearch-jump-hit) {
-  background-color: #f4d174;
-  color: #211a0b;
+/* 原生界面的跳转标记始终取酒馆主题色，不覆盖宿主的正文样式。 */
+:root {
+  --kw-jump-accent: var(--SmartThemeQuoteColor, var(--SmartThemeEmColor, var(--SmartThemeBodyColor, #888)));
+  --kw-jump-ink: var(--SmartThemeBodyColor, #ededed);
+  --kw-jump-bg: var(--SmartThemeBlurTintColor, #272727);
+  --kw-jump-paint: var(--kw-jump-accent);
 }
 
-.kwsearch-field-hit::selection {
-  background-color: #f4d174;
-  color: #211a0b;
+@supports (color: color-mix(in srgb, #000, #fff)) {
+  :root {
+    --kw-jump-bg: color-mix(in srgb, var(--SmartThemeBlurTintColor, #272727), var(--kw-jump-accent) 36%);
+    --kw-jump-paint: color-mix(in srgb, var(--kw-jump-accent) 38%, transparent);
+  }
+}
+
+/* 编辑框背景只画匹配，不遮挡文字、光标或滚动条。 */
+.kwsearch-field-painted { background: var(--kwsearch-field-background) !important; }
+
+::highlight(kwsearch-jump-hit) {
+  background-color: var(--kw-jump-bg);
+  color: var(--kw-jump-ink);
+}
+
+.kwsearch-field-hit::selection,
+.kwsearch-message-hit .mes_text::selection,
+.kwsearch-message-hit .mes_text ::selection {
+  background-color: var(--kw-jump-bg);
+  color: var(--kw-jump-ink);
   text-shadow: none;
 }
 
 /* 跳转后在酒馆原有界面上提示目标位置。 */
 @keyframes kwsearch-flash-kf { to { outline-color: transparent; } }
 .kwsearch-flash {
-  outline: 2px solid var(--SmartThemeBodyColor, #777);
+  outline: 2px solid var(--kw-jump-accent);
   outline-offset: 2px;
   animation: kwsearch-flash-kf 1.8s ease-out both;
 }
@@ -774,11 +828,43 @@
   .kwregex-option span { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 6px; }
 }
 
-@media (pointer: coarse) {
-  .kwsearch-panel { --kw-control-height: 34px; }
-  .kwsearch-query > .kws-btn, .kwsearch-panel .kws-input { min-height: 42px; }
-  .kwsearch-panel :is(.kws-input, .kws-replace, .kws-world-pick) { font-size: 16px; }
-  .kwsearch-panel :is(.kwsearch-scopes, .kwsearch-match) label { min-height: 32px; }
+/* 和浮窗脚本的全屏条件一致，使用当前可视视口（软键盘弹出时也可滚动）。 */
+@media (pointer: coarse), (max-width: 600px) {
+  .kwsearch-panel {
+    --kw-inset: 10px;
+    --kw-control-height: 30px;
+    --kw-available-height: var(--kw-viewport-height);
+  }
+  .kwsearch-panel.kwsearch-window,
+  .kwsearch-panel.kwsearch-window.kwv-panel,
+  .kwsearch-panel.kwc-panel {
+    width: var(--kw-viewport-width, 100vw);
+    height: var(--kw-viewport-height);
+    max-height: none;
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .kwsearch-panel.kwsearch-window > .kwsearch-head { cursor: default; touch-action: auto; }
+  body:has(> .kwv-panel.kwsearch-window) > .kwsearch-ball { visibility: hidden; }
+  .popup:has(.kwc-panel) { width: 100vw; }
+  .kwsearch-window > .kwsearch-content, .kwc-panel > .kwsearch-content { flex: 1 1 auto; }
+  .kwsearch-head, .kwsearch-footer { padding-block: 7px; }
+  .kwsearch-head:has(+ .kwsearch-query) { padding-bottom: 5px; }
+  .kwsearch-head .kwsearch-title { font-size: 15px; }
+  .kwsearch-ic { width: 28px; height: 28px; font-size: 14px; }
+  .kwsearch-query { gap: 5px; padding-bottom: 8px; }
+  .kwsearch-query > .kws-btn, .kwsearch-panel .kws-input { min-height: 32px; }
+  .kwsearch-query > .kws-btn { min-width: 0; padding-inline: 8px; gap: 4px; }
+  .kwsearch-query > .kws-btn i { font-size: 11px; }
+  .kwsearch-panel .kws-query-clear { inset-block: 3px; width: 25px; }
+  /* iOS：输入框字体保持 16px，避免打开软键盘时自动放大页面。 */
+  .kwsearch-panel :is(.kws-input, .kws-replace, .kws-world-filter) { font-size: 16px; }
+  .kwsearch-panel .kws-input { padding-inline: 8px 31px; }
+  .kwsearch-content { gap: 8px; padding-block: 8px; }
+  .kwsearch-scope-section, .kwsearch-regex-scopes, .kwsearch-replace { gap: 6px; padding: 7px; }
+  .kwsearch-panel :is(.kwsearch-scopes, .kwsearch-match) label { min-height: 27px; padding: 2px 6px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

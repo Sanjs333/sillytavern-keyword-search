@@ -1,8 +1,12 @@
+// 和 style.css 的全屏条件保持一致，悬浮球仍可拖动。
+export const isCompactWindow = () => window.matchMedia('(pointer: coarse), (max-width: 600px)').matches;
+
 // 浮窗直接挂在 body 上，只在自身范围内接收指针事件。
 export function positionFloatingWindow(element, handle, initialPosition) {
     const controller = new AbortController();
     const { signal } = controller;
     const visualViewport = window.visualViewport;
+    const isFullscreen = () => element.classList.contains('kwsearch-window') && isCompactWindow();
     let position;
     let drag;
     let ignoreClick = false;
@@ -18,6 +22,12 @@ export function positionFloatingWindow(element, handle, initialPosition) {
         };
         element.style.setProperty('--kw-viewport-width', `${viewport.width}px`);
         element.style.setProperty('--kw-viewport-height', `${viewport.height}px`);
+        if (isFullscreen()) {
+            endDrag();
+            element.style.left = `${viewport.left}px`;
+            element.style.top = `${viewport.top}px`;
+            return;
+        }
         const width = element.offsetWidth;
         const height = element.offsetHeight;
         const { x, y } = position ?? initialPosition(viewport, width, height);
@@ -60,7 +70,7 @@ export function positionFloatingWindow(element, handle, initialPosition) {
     }
 
     handle.addEventListener('pointerdown', event => {
-        if (!event.isPrimary || event.button !== 0) return;
+        if (!event.isPrimary || event.button !== 0 || isFullscreen()) return;
         endDrag();
         clearTimeout(ignoreClickTimer);
         ignoreClick = false;

@@ -28,14 +28,18 @@ function measureField(field, value, firstIndex, spans) {
         const bounds = mirror.getBoundingClientRect();
         const relative = ({ top, left, width, height }) => ({ top: top - bounds.top, left: left - bounds.left, width, height });
         const boxes = [];
+        let firstBox;
         for (const [start, end] of spans) {
             range.setStart(text, start);
             range.setEnd(text, end);
             for (const rect of range.getClientRects()) {
-                if (rect.width && rect.height) boxes.push(relative(rect));
+                if (!rect.width || !rect.height) continue;
+                const box = relative(rect);
+                boxes.push(box);
+                if (start === firstIndex) firstBox ??= box;
             }
         }
-        const point = firstIndex == null ? null : (() => {
+        const point = firstIndex == null ? null : firstBox ?? (() => {
             range.setStart(text, firstIndex);
             range.collapse(true);
             return relative(range.getBoundingClientRect());
@@ -65,7 +69,7 @@ function paintField(field, boxes, background) {
         const w = Math.min(clientWidth, left - scrollLeft + width) - x;
         const h = Math.min(clientHeight, top - scrollTop + height) - y;
         if (w <= 0 || h <= 0) continue;
-        layers.push(`linear-gradient(#e9af3275, #e9af3275) ${x}px ${y}px / ${w}px ${h}px no-repeat padding-box`);
+        layers.push(`linear-gradient(var(--kw-jump-paint), var(--kw-jump-paint)) ${x}px ${y}px / ${w}px ${h}px no-repeat padding-box`);
     }
     field.classList.toggle('kwsearch-field-painted', layers.length > 0);
     const property = '--kwsearch-field-background';
@@ -73,31 +77,76 @@ function paintField(field, boxes, background) {
     else field.style.removeProperty(property);
 }
 
-function scrollContainer(el) {
+function scrollParents(el) {
+    const parents = [];
+    const root = document.scrollingElement;
     for (let parent = el.parentElement; parent; parent = parent.parentElement) {
-        if (parent.scrollHeight > parent.clientHeight && /auto|scroll|overlay/.test(getComputedStyle(parent).overflowY)) return parent;
+        if (parent !== root && /^(auto|scroll|overlay|hidden)$/.test(getComputedStyle(parent).overflowY)) parents.push(parent);
     }
-    return null;
+    if (root) parents.push(root);
+    return parents;
 }
 
-function centerPoint(container, top, height) {
-    if (!container) return;
-    const bounds = container.getBoundingClientRect();
-    container.scrollTop += top + height / 2 - bounds.top - container.clientTop - container.clientHeight / 2;
+// 由内向外处理滚动容器，中心按容器与当前可视视口的交集计算。
+export function centerJumpTarget(target, matchBounds) {
+    const viewport = window.visualViewport;
+    const viewportTop = viewport?.offsetTop ?? 0;
+    const viewportBottom = viewportTop + (viewport?.height ?? document.documentElement.clientHeight);
+    for (const parent of scrollParents(target)) {
+        if (parent.scrollHeight <= parent.clientHeight) continue;
+        let top = viewportTop, bottom = viewportBottom;
+        if (parent !== document.scrollingElement) {
+            const rect = parent.getBoundingClientRect();
+            const contentTop = rect.top + parent.clientTop;
+            top = Math.max(top, contentTop);
+            bottom = Math.min(bottom, contentTop + parent.clientHeight);
+            if (bottom <= top) { // 内层暂时完全被卷出屏幕，先在内层定位。
+                top = contentTop;
+                bottom = top + parent.clientHeight;
+            }
+        }
+        const box = target.getBoundingClientRect();
+        const point = matchBounds?.(box, bottom - top) ?? box;
+        parent.scrollTo({ top: parent.scrollTop + point.top + point.height / 2 - (top + bottom) / 2, behavior: 'instant' });
+    }
 }
 
-export function highlightField(field, regex) {
+// 原生抽屉展开和移动端视口变化可能比首次定位晚一帧或一个过渡；用户开始操作后不再抢滚动。
+function settleJumpLayout(target, center, signal) {
+    if (signal.aborted) return;
+    const listeners = new AbortController();
+    const options = { capture: true, passive: true, signal: listeners.signal };
+    const observer = new ResizeObserver(() => { if (target.isConnected) center(); });
+    const stop = () => {
+        observer.disconnect();
+        listeners.abort();
+        clearTimeout(timer);
+    };
+    const timer = setTimeout(stop, 400);
+    observer.observe(target);
+    for (const parent of scrollParents(target)) observer.observe(parent);
+    window.visualViewport?.addEventListener('resize', center, options);
+    for (const event of ['pointerdown', 'wheel', 'keydown']) window.addEventListener(event, stop, options);
+    signal.addEventListener('abort', stop, { once: true, signal: listeners.signal });
+}
+
+export function highlightField(field, regex, { focus = true } = {}) {
     regex.lastIndex = 0;
     const match = regex.exec(field.value);
     if (!match || typeof field.setSelectionRange !== 'function') return false;
     clearJumpHighlight();
-    field.focus({ preventScroll: true });
-    field.setSelectionRange(match.index, match.index + match[0].length);
+    const textarea = field instanceof HTMLTextAreaElement;
+    // 移动端仅绘制 textarea 匹配，避免自动聚焦触发键盘或浏览器的二次滚动。
+    if (focus || !textarea) {
+        field.focus({ preventScroll: true });
+        field.setSelectionRange(match.index, match.index + match[0].length);
+    }
     field.classList.add('kwsearch-field-hit');
     const listeners = new AbortController();
     const { signal } = listeners;
-    let layout, observer;
+    let layout, observer, timer;
     const cleanup = () => {
+        clearTimeout(timer);
         observer?.disconnect();
         listeners.abort();
         field.classList.remove('kwsearch-field-hit', 'kwsearch-field-painted');
@@ -106,34 +155,52 @@ export function highlightField(field, regex) {
     };
     clearCurrent = cleanup;
     field.addEventListener('blur', cleanup, { signal });
-    if (!(field instanceof HTMLTextAreaElement)) return true;
+    if (document.activeElement !== field) timer = setTimeout(cleanup, 15000);
+    if (!textarea) {
+        const center = () => centerJumpTarget(field);
+        center();
+        settleJumpLayout(field, center, signal);
+        return true;
+    }
 
     let value, spans;
     const paint = () => paintField(field, layout.boxes, layout.background);
-    const measure = (firstIndex) => {
+    const measure = () => {
         if (!field.isConnected || !field.clientWidth || !field.clientHeight) { cleanup(); return; }
         if (value !== field.value) {
             value = field.value;
             spans = matchingSpans(value, regex);
         }
         field.classList.remove('kwsearch-field-painted');
-        layout = measureField(field, value, firstIndex, spans);
-        return layout.point;
+        layout = measureField(field, value, value === initialValue ? match.index : null, spans);
     };
-    const point = measure(match.index);
-    if (!point) return true;
-    field.scrollTop = point.top - (field.clientHeight - point.height) / 2;
-    if (field.wrap === 'off') field.scrollLeft = point.left - field.clientWidth / 2;
-    const top = field.getBoundingClientRect().top + field.clientTop + point.top - field.scrollTop;
-    centerPoint(scrollContainer(field), top, point.height);
-    paint();
-
+    const initialValue = field.value;
+    const center = () => {
+        const point = layout?.point;
+        if (!point || !field.isConnected) return;
+        const height = Math.min(field.clientHeight, window.visualViewport?.height ?? document.documentElement.clientHeight);
+        field.scrollTo({
+            top: point.top + point.height / 2 - height / 2,
+            left: field.scrollWidth > field.clientWidth ? point.left + point.width / 2 - field.clientWidth / 2 : field.scrollLeft,
+            behavior: 'instant',
+        });
+        // 外层居中编辑框。编辑框比可见区更高时，优先让命中文本可见并居中。
+        centerJumpTarget(field, (box, visibleHeight) => box.height <= visibleHeight ? box : {
+            top: box.top + field.clientTop + point.top - field.scrollTop,
+            height: point.height,
+        });
+        paint();
+    };
     const update = () => { measure(); if (!signal.aborted) paint(); };
+    measure();
+    if (signal.aborted) return true;
+    center();
     field.addEventListener('input', update, { signal });
     field.addEventListener('scroll', paint, { passive: true, signal });
     observer = new ResizeObserver(update);
     observer.observe(field);
     document.fonts?.addEventListener('loadingdone', update, { signal });
+    settleJumpLayout(field, center, signal);
     return true;
 }
 
@@ -196,13 +263,17 @@ export function highlightMessage(message, regex) {
         if (!selection) return false;
         selection.removeAllRanges();
         selection.addRange(first);
+        message.classList.add('kwsearch-message-hit');
         remove = () => {
+            message.classList.remove('kwsearch-message-hit');
             if (selection.rangeCount && selection.getRangeAt(0) === first) selection.removeAllRanges();
         };
     }
-    const point = first.getClientRects()[0];
-    centerPoint(scrollContainer(message), point.top, point.height);
-    clearCurrent = () => { clearTimeout(timer); remove(); };
+    const listeners = new AbortController();
+    const center = () => centerJumpTarget(message, () => first.getClientRects()[0]);
+    center();
+    settleJumpLayout(message, center, listeners.signal);
+    clearCurrent = () => { clearTimeout(timer); listeners.abort(); remove(); };
     const timer = setTimeout(clearJumpHighlight, 15000);
     return true;
 }

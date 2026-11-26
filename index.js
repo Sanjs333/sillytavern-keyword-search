@@ -1,7 +1,9 @@
 import { createPresetStore, replaceText } from "./safe-data.js";
 import { createRegexStore, REGEX_SCOPES } from "./regex-data.js";
+import { clearJumpHighlight, highlightField, highlightMessage } from "./jump-highlight.js";
+import { centerFloatingWindow, positionFloatingWindow } from "./floating-window.js";
 
-/* 关键词搜索 Keyword Search for SillyTavern
+/* 酒馆第三方扩展：关键词搜索
  * 搜索范围：当前预设 / 世界书 / 当前角色卡 / 当前聊天 / 全部角色卡 / 全部聊天
  * 数据访问统一走 SillyTavern.getContext()，跨版本相对稳定。
  */
@@ -61,21 +63,21 @@ function clearHistory() {
 }
 
 function saveLastState(query, scopes, opts) {
+    kwLastState = { query, scopes, opts };
     const s = getStore();
     if (!s) return;
-    s.last = { query, scopes, opts };
+    s.last = kwLastState;
     saveStore();
 }
 
 function getLastState() {
     const s = getStore();
-    return s ? s.last : null;
+    return s?.last ?? kwLastState;
 }
 
 // 上次搜索结果（仅本会话内存，不持久化——结果可能过时且体积大）
-let kwLastGroups = null;
-let kwLastQuery = '';
-let kwLastOpts = { caseSensitive: false, regex: false };
+let kwLastState = null;
+let kwLastResult = null;
 
 /* ============================================================
  * 数据访问层（多路探测 + 降级）
@@ -108,18 +110,17 @@ function getAllPresetItems() {
         return [];
     }
     const names = pm.getAllPresets() || [];
-    const cur = (typeof pm.getSelectedPresetName === 'function') ? pm.getSelectedPresetName() : null;
     const out = [];
     for (const name of names) {
         let preset;
         try { preset = pm.getCompletionPresetByName(name); } catch (e) { preset = null; }
         const prompts = (preset && Array.isArray(preset.prompts)) ? preset.prompts : [];
-        for (const p of prompts) {
+        for (const [idx, p] of prompts.entries()) {
             if (!p || p.marker || !p.content) continue;
             out.push({
                 title: `${name} · ${p.name || p.identifier || '(未命名条目)'}`,
                 content: `${p.content}`,
-                jump: { type: 'presetAll', preset: name, identifier: p.identifier, name: p.name, isCurrent: name === cur },
+                jump: { type: 'presetAll', preset: name, identifier: p.identifier, name: p.name, idx },
             });
         }
     }
@@ -181,8 +182,8 @@ function getCurrentWorldBookName() {
     return null;
 }
 
-// 把一个角色对象拆成可搜索的字段。withJump=true 时附带跳转信息（仅当前角色用）
-function characterToItems(ch, withJump) {
+// 当前角色打开原生编辑框，其余角色只读查看，不切换聊天。
+function characterToItems(ch) {
     if (!ch) return [];
     const d = ch.data || {};
     const fields = [
@@ -197,15 +198,17 @@ function characterToItems(ch, withJump) {
     ];
     const out = fields
         .filter(([, , v]) => v && `${v}`.trim())
-        .map(([key, label, v]) => {
-            const item = { title: `${ch.name} · ${label}`, content: `${v}` };
-            if (withJump) item.jump = { type: 'char', field: key };
-            return item;
-        });
+        .map(([field, label, v]) => ({
+            title: `${ch.name} · ${label}`, content: `${v}`,
+            jump: { type: 'char', avatar: ch.avatar, field },
+        }));
     // 备用开场白（alternate greetings）
     const alts = Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [];
     alts.forEach((g, i) => {
-        if (g && `${g}`.trim()) out.push({ title: `${ch.name} · 备用开场白 #${i + 1}`, content: `${g}` });
+        if (g && `${g}`.trim()) out.push({
+            title: `${ch.name} · 备用开场白 #${i + 1}`, content: `${g}`,
+            jump: { type: 'char', avatar: ch.avatar, field: 'altgreet', index: i },
+        });
     });
     return out;
 }
@@ -213,7 +216,7 @@ function characterToItems(ch, withJump) {
 // 当前角色卡
 function getCharacterFields() {
     const c = ctx();
-    return characterToItems(c.characters && c.characters[c.characterId], true);
+    return characterToItems(c.characters?.[c.characterId]);
 }
 
 // 该角色绑定的世界书条目（内嵌 character_book + data.extensions.world + charLore 附加书）
@@ -247,18 +250,29 @@ async function getCharBoundWorldItems(ch) {
             } catch (e) { console.warn(`[${EXT_ID}] 角色世界书读取失败: ${name}`, e); }
         }
     }
-    // 内嵌 character_book（无独立世界书可跳，仅展示）
-    const emb = d.character_book && d.character_book.entries;
-    if (emb) {
-        const list = Array.isArray(emb) ? emb : Object.values(emb);
-        for (const e of list) {
-            if (!e) continue;
-            const keys = [].concat(e.keys || e.key || []);
-            const title = e.comment || (keys.length ? keys.join(', ') : '(内嵌条目)');
-            out.push({ title: `内嵌 · ${title}`, content: `${e.content || ''}` });
-        }
+    // 内嵌世界书没有独立编辑器，不自动导入或修改角色卡。
+    for (const [key, e] of Object.entries(d.character_book?.entries || {})) {
+        if (!e) continue;
+        const keys = [].concat(e.keys || e.key || []);
+        const title = e.comment || (keys.length ? keys.join(', ') : '(内嵌条目)');
+        out.push({ title: `内嵌 · ${title}`, content: `${e.content || ''}`, jump: { type: 'embeddedWorld', avatar: ch.avatar, key } });
     }
     return out;
+}
+
+// 单人聊天首项是元数据，群聊正文从第一项开始。
+async function readChatArchive({ avatar, name, file, group }, headers = ctx().getRequestHeaders?.() || {}) {
+    const response = await fetch(group ? '/api/chats/group/get' : '/api/chats/get', {
+        method: 'POST', headers, cache: 'no-cache',
+        body: JSON.stringify(group ? { id: file } : { ch_name: name, file_name: file, avatar_url: avatar }),
+    });
+    if (!response.ok) throw new Error('无法读取该聊天存档');
+    const data = await response.json();
+    return Array.isArray(data) ? data.slice(group ? 0 : 1) : [];
+}
+
+function archiveText(messages) {
+    return messages.map(m => m?.mes || '').filter(Boolean).join('\n');
 }
 
 // 该角色的全部聊天存档（按消息，点击可跳到具体楼层；非当前存档会先打开）
@@ -275,18 +289,14 @@ async function getCharacterChatItems(ch) {
             await Promise.all(files.map(async (f) => {
                 const fileName = `${f.file_name}`.replace(/\.jsonl$/, '');
                 try {
-                    const r = await fetch('/api/chats/get', { method: 'POST', headers, cache: 'no-cache', body: JSON.stringify({ ch_name: ch.name, file_name: fileName, avatar_url: ch.avatar }) });
-                    if (r.ok) {
-                        const arr = await r.json();
-                        const list = Array.isArray(arr) ? arr.slice() : [];
-                        if (list.length) list.shift(); // 首项是元数据
-                        list.forEach((m, i) => {
-                            const mes = m && m.mes ? `${m.mes}` : '';
-                            if (!mes.trim()) return;
-                            const who = m.is_user ? (c.name1 || 'You') : (m.name || ch.name);
-                            out.push({ title: `${fileName} · #${i} ${who}`, content: mes, jump: { type: 'chatfile', file: fileName, mesid: i } });
-                        });
-                    }
+                    const archive = { avatar: ch.avatar, name: ch.name, file: fileName };
+                    const messages = await readChatArchive(archive, headers);
+                    messages.forEach((m, i) => {
+                        const mes = `${m?.mes || ''}`;
+                        if (!mes.trim()) return;
+                        const who = m.is_user ? (c.name1 || 'You') : (m.name || ch.name);
+                        out.push({ title: `${fileName} · #${i} ${who}`, content: mes, jump: { type: 'chatfile', ...archive, mesid: i } });
+                    });
                 } catch (e) { console.warn(`[${EXT_ID}] 取该角色聊天失败`, fileName, e); }
             }));
         }
@@ -313,14 +323,23 @@ async function getAllCharacterFields(onProgress) {
     return out;
 }
 
+function getChatLocation(c = ctx()) {
+    return {
+        file: c.getCurrentChatId?.(),
+        avatar: c.characters?.[c.characterId]?.avatar,
+        group: c.groupId || null,
+    };
+}
+
 // 当前聊天记录
 function getChatMessages() {
     const c = ctx();
     const chat = c.chat || [];
+    const location = getChatLocation(c);
     return chat.map((m, i) => ({
         title: `#${i} ${m.is_user ? (c.name1 || 'You') : (m.name || 'Char')}`,
         content: `${m.mes || ''}`,
-        jump: { type: 'chat', mesid: i },
+        jump: { type: 'chat', mesid: i, location },
     }));
 }
 
@@ -333,12 +352,6 @@ async function getAllChatItems(onProgress) {
     const total = chars.length + groups.length;
     let done = 0;
     const out = [];
-
-    const flatten = (arr, dropFirst) => {
-        const list = Array.isArray(arr) ? arr.slice() : [];
-        if (dropFirst && list.length) list.shift(); // 单人聊天首项是元数据
-        return list.map(m => (m && m.mes ? `${m.mes}` : '')).filter(Boolean).join('\n');
-    };
 
     // 角色聊天
     for (const ch of chars) {
@@ -355,14 +368,9 @@ async function getAllChatItems(onProgress) {
                     await Promise.all(files.map(async (f) => {
                         const fileName = `${f.file_name}`.replace(/\.jsonl$/, '');
                         try {
-                            const r = await fetch('/api/chats/get', {
-                                method: 'POST', headers, cache: 'no-cache',
-                                body: JSON.stringify({ ch_name: ch.name, file_name: fileName, avatar_url: ch.avatar }),
-                            });
-                            if (r.ok) {
-                                const text = flatten(await r.json(), true);
-                                if (text.trim()) out.push({ title: `${ch.name} · ${fileName}`, content: text });
-                            }
+                            const jump = { type: 'chatArchive', avatar: ch.avatar, name: ch.name, file: fileName };
+                            const text = archiveText(await readChatArchive(jump, headers));
+                            if (text.trim()) out.push({ title: `${ch.name} · ${fileName}`, content: text, jump });
                         } catch (e) { console.warn(`[${EXT_ID}] 取聊天失败`, ch.name, fileName, e); }
                     }));
                 }
@@ -376,14 +384,9 @@ async function getAllChatItems(onProgress) {
         const files = Array.isArray(g.chats) ? g.chats : [];
         await Promise.all(files.map(async (fileName) => {
             try {
-                const r = await fetch('/api/chats/group/get', {
-                    method: 'POST', headers, cache: 'no-cache',
-                    body: JSON.stringify({ id: fileName }),
-                });
-                if (r.ok) {
-                    const text = flatten(await r.json(), false);
-                    if (text.trim()) out.push({ title: `[群] ${g.name} · ${fileName}`, content: text });
-                }
+                const jump = { type: 'chatArchive', file: fileName, group: true };
+                const text = archiveText(await readChatArchive(jump, headers));
+                if (text.trim()) out.push({ title: `[群] ${g.name} · ${fileName}`, content: text, jump });
             } catch (e) { console.warn(`[${EXT_ID}] 取群聊失败`, g.name, fileName, e); }
         }));
         onProgress && onProgress(++done, total);
@@ -441,10 +444,11 @@ function scan(items, query, opts) {
 async function runSearch(query, scopes, opts, onProgress) {
     const groups = [];
     if (scopes.preset) {
+        const preset = getOpenAIPresetManager()?.getSelectedPresetName?.();
         const items = getPresetPrompts()
             .map((p, i) => ({ p, i }))
             .filter(({ p }) => p && !p.marker && p.content)
-            .map(({ p, i }) => ({ title: p.name || p.identifier || '(未命名条目)', content: `${p.content}`, jump: { type: 'preset', identifier: p.identifier, name: p.name, idx: i } }));
+            .map(({ p, i }) => ({ title: p.name || p.identifier || '(未命名条目)', content: `${p.content}`, jump: { type: 'preset', preset, identifier: p.identifier, name: p.name, idx: i } }));
         groups.push({ label: '当前预设', icon: 'fa-sliders', cat: 'preset', ...scan(items, query, opts) });
     }
     const regexGroups = await regexStore.collect(scopes);
@@ -499,112 +503,155 @@ function esc(s) {
     return `${s}`.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
-/* ---------- UI（使用酒馆原生弹窗渲染，移动端更稳） ---------- */
+/* ---------- UI ---------- */
 
-// 可选配色：8 套色系 + 跟随酒馆主题 + 跟随时间
-const KW_DEFAULT_THEME = 'mist';
+// 四个定位角框住三行文本，单独标亮命中的一行。与普通放大镜区分。
+const SEARCH_ICON = `<svg class="kwsearch-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+  <path d="M8 3.5H4.5V7M16 3.5h3.5V7M4.5 17v3.5H8m11.5-3.5v3.5H16M8 8h8M8 16h6"/>
+  <rect x="6.5" y="10" width="11" height="4" rx="1" fill="currentColor" stroke="none"/>
+</svg>`;
+
+const COLOR_MODES = [
+    { id: 'follow', label: '跟随', name: '跟随酒馆主题', icon: 'fa-circle-half-stroke' },
+    { id: 'day', label: '日间', name: '日间模式', icon: 'fa-sun' },
+    { id: 'night', label: '夜间', name: '夜间模式', icon: 'fa-moon' },
+];
+let sessionColorMode;
+
+function emptyResult(icon, title, hint) {
+    return `<div class="kwsearch-empty">
+      <span class="kwsearch-ic" aria-hidden="true"><i class="fa-solid ${icon}"></i></span>
+      <div><strong>${esc(title)}</strong><div>${esc(hint)}</div></div>
+    </div>`;
+}
 
 const PANEL_HTML = `
-<div class="kwsearch-panel" data-theme="mist">
- <div class="kwsearch-glass">
-  <div class="kwsearch-head">
-    <div class="kwsearch-title"><span class="kwsearch-ic"><i class="fa-solid fa-magnifying-glass"></i></span>关键词搜索</div>
-    <div class="kwsearch-sw">
-      <button class="kws-dot" data-t="gold" style="background:linear-gradient(160deg,#fbe6a8,#d4a73c)" title="黑金"></button>
-      <button class="kws-dot" data-t="violet" style="background:linear-gradient(160deg,#ecc4ff,#a64dff)" title="粉紫"></button>
-      <button class="kws-dot" data-t="crimson" style="background:linear-gradient(135deg,#6db4ff,#ff8aa3)" title="红蓝"></button>
-      <button class="kws-dot" data-t="emerald" style="background:linear-gradient(160deg,#9bf0cf,#1fae7e)" title="祖母绿"></button>
-      <button class="kws-dot" data-t="ocean" style="background:linear-gradient(160deg,#a6e6fa,#1f93c9)" title="深海"></button>
-      <button class="kws-dot" data-t="mist" style="background:linear-gradient(160deg,#fbfcff,#aeb8e0)" title="月白"></button>
-      <button class="kws-dot" data-t="sakura" style="background:linear-gradient(160deg,#ffe1ec,#f3a8c4)" title="樱粉"></button>
-      <button class="kws-dot" data-t="sunset" style="background:linear-gradient(160deg,#ffd9b3,#f2884b)" title="落日"></button>
-      <button class="kws-dot kws-special" data-t="follow" title="跟随酒馆主题"><i class="fa-solid fa-palette"></i></button>
-      <button class="kws-dot kws-time" data-t="auto" title="跟随时间"><i class="fa-solid fa-sun"></i></button>
-      <button class="kws-close" title="关闭"><i class="fa-solid fa-xmark"></i></button>
+<div class="kwsearch-panel">
+  <header class="kwsearch-head">
+    <div class="kwsearch-heading">
+      <span class="kwsearch-ic" aria-hidden="true">${SEARCH_ICON}</span>
+      <h2 class="kwsearch-title">关键词搜索</h2>
+    </div>
+    <div class="kwsearch-actions">
+      <button type="button" class="kws-btn kws-mode">
+        <i aria-hidden="true"></i><span></span>
+      </button>
+      <button type="button" class="kws-btn kws-icon-btn kws-minimize" title="最小化" aria-label="最小化"><i class="fa-solid fa-minus" aria-hidden="true"></i></button>
+      <button type="button" class="kws-btn kws-icon-btn kws-close" title="关闭" aria-label="关闭"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+    </div>
+  </header>
+  <div class="kwsearch-query" role="search" aria-label="关键词搜索">
+    <div class="kws-input-wrap">
+      <input type="text" class="kws-input" aria-label="关键词" placeholder="输入关键词…" autocomplete="off" enterkeyhint="search" />
+      <button type="button" class="kws-btn kws-icon-btn kws-query-clear" aria-label="清除关键词" title="清除关键词" hidden><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+    </div>
+    <button type="button" class="kws-btn kws-primary kws-go"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i> 搜索</button>
+    <button type="button" class="kws-btn kws-replace-toggle" aria-expanded="false"><i class="fa-solid fa-right-left" aria-hidden="true"></i> 替换</button>
+  </div>
+  <div class="kwsearch-content kwsearch-workspace">
+    <div class="kwsearch-history" hidden></div>
+    <div class="kwsearch-match" role="group" aria-label="匹配选项">
+      <label><input type="checkbox" class="kws-case"> 区分大小写</label>
+      <label><input type="checkbox" class="kws-regex"> 正则匹配</label>
+      <button type="button" class="kws-btn kws-help" title="正则匹配说明" aria-label="正则匹配说明" aria-expanded="false">?</button>
+    </div>
+    <div class="kwsearch-helpbox" hidden>正则匹配：把关键词当成正则表达式。例如 <code>女(性|权)</code> 同时匹配「女性」和「女权」，<code>\\d+</code> 匹配任意数字。不勾选时，按普通文字搜索。</div>
+    <section class="kwsearch-scope-section" aria-label="搜索范围">
+      <div class="kwsearch-scope-head">
+        <span class="kwsearch-section-title"><i class="fa-solid fa-layer-group" aria-hidden="true"></i>搜索范围</span>
+        <button type="button" class="kws-btn kws-more-scopes" aria-expanded="false">更多范围 <span class="kws-scope-count" hidden></span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></button>
+      </div>
+      <div class="kwsearch-scopes">
+        <label><input type="checkbox" data-scope="preset" checked> 当前预设</label>
+        <label><input type="checkbox" data-scope="world" checked> 全部世界书</label>
+        <label><input type="checkbox" data-scope="worldOne"> 指定世界书</label>
+        <label><input type="checkbox" data-scope="char"> 当前角色卡</label>
+        <label><input type="checkbox" data-scope="chat"> 当前聊天</label>
+      </div>
+      <div class="kwsearch-worldpick" hidden>
+        <i class="fa-solid fa-book" aria-hidden="true"></i>
+        <select class="kws-world-pick" aria-label="选择世界书"></select>
+      </div>
+      <div class="kwsearch-more-scopes" hidden>
+        <div class="kwregex-heading"><span>全局搜索</span><span class="kwsearch-hint">角色与聊天需扫描磁盘</span></div>
+        <div class="kwsearch-scopes">
+          <label><input type="checkbox" data-scope="presetAll"> 全部预设</label>
+          <label><input type="checkbox" data-scope="charAll"> 全部角色卡</label>
+          <label><input type="checkbox" data-scope="chatAll"> 全部聊天</label>
+        </div>
+        <section class="kwsearch-regex-scopes" aria-label="正则脚本搜索范围">
+          <div class="kwregex-heading"><span>正则脚本</span><span class="kwsearch-hint">仅搜索「替换为」内容</span></div>
+          <div class="kwregex-options">
+            <label class="kwregex-option"><input type="checkbox" data-scope="regexGlobal"><span><b>全局</b><small>全局脚本</small></span></label>
+            <label class="kwregex-option"><input type="checkbox" data-scope="regexPreset"><span><b>预设</b><small>当前预设绑定</small></span></label>
+            <label class="kwregex-option"><input type="checkbox" data-scope="regexCharacter"><span><b>角色卡</b><small>当前角色绑定</small></span></label>
+          </div>
+        </section>
+      </div>
+    </section>
+    <div class="kwsearch-replace" hidden>
+      <input type="text" class="kws-replace" aria-label="替换为" placeholder="替换为…（留空＝删除该词）" />
+      <button type="button" class="kws-btn kws-replace-go">查找可替换项</button>
+      <div class="kws-replace-hint"><i class="fa-solid fa-circle-info" aria-hidden="true"></i> 先预览匹配项，再勾选要修改的条目。</div>
+    </div>
+    <div class="kwsearch-output">
+      <div class="kwsearch-summary" role="status"></div>
+      <div class="kwsearch-tabs" role="group" aria-label="结果分类"></div>
+      <div class="kwsearch-results"></div>
+      <div class="kwsearch-idle">${emptyResult('fa-magnifying-glass', '输入关键词开始搜索', '勾选范围后，点击「搜索」或按 Enter。')}</div>
     </div>
   </div>
-  <input type="text" class="kws-input" placeholder="输入关键词，例如：女性向" />
-  <div class="kwsearch-history"></div>
-  <div class="kwsearch-scopes">
-    <label><input type="checkbox" data-scope="preset" checked> 当前预设</label>
-    <label><input type="checkbox" data-scope="world" checked> 世界书</label>
-    <label><input type="checkbox" data-scope="worldOne"> 指定世界书</label>
-    <label><input type="checkbox" data-scope="char"> 当前角色卡</label>
-    <label><input type="checkbox" data-scope="chat"> 当前聊天</label>
-    <button type="button" class="kws-more-regex" aria-expanded="false" title="搜索正则脚本的替换为内容"><i class="fa-solid fa-code"></i> 正则脚本 <i class="fa-solid fa-chevron-down"></i></button>
-    <button class="kws-more-scopes" title="全局范围（需扫描磁盘，较慢）">全局 <i class="fa-solid fa-chevron-down"></i></button>
-  </div>
-  <section class="kwsearch-regex-scopes" hidden aria-label="正则脚本搜索范围">
-    <div class="kwregex-heading"><span><i class="fa-solid fa-code"></i> 正则脚本</span><span class="kwregex-caption">仅搜索「替换为」内容</span></div>
-    <div class="kwregex-options">
-      <label class="kwregex-option" data-region="global"><input type="checkbox" data-scope="regexGlobal"><span class="kwregex-icon"><i class="fa-solid fa-globe"></i></span><span><b>全局</b><small>全局脚本</small></span></label>
-      <label class="kwregex-option" data-region="preset"><input type="checkbox" data-scope="regexPreset"><span class="kwregex-icon"><i class="fa-solid fa-sliders"></i></span><span><b>预设</b><small>当前预设绑定</small></span></label>
-      <label class="kwregex-option" data-region="character"><input type="checkbox" data-scope="regexCharacter"><span class="kwregex-icon"><i class="fa-solid fa-user"></i></span><span><b>角色卡</b><small>当前角色绑定</small></span></label>
-    </div>
-    <p class="kwregex-note"><i class="fa-solid fa-shield-halved"></i> 三类来源独立保存，不改查找表达式、开关或执行顺序。已停用脚本也可搜索。</p>
-  </section>
-  <div class="kwsearch-worldpick" hidden>
-    <i class="fa-solid fa-book"></i>
-    <select class="kws-world-pick"></select>
-  </div>
-  <div class="kwsearch-scopes kwsearch-global" hidden>
-    <label><input type="checkbox" data-scope="presetAll"> 全部预设</label>
-    <label><input type="checkbox" data-scope="charAll"> 全部角色卡</label>
-    <label><input type="checkbox" data-scope="chatAll"> 全部聊天</label>
-    <span class="kwsearch-hint">扫描磁盘，较慢</span>
-  </div>
-  <div class="kwsearch-opts">
-    <label><input type="checkbox" class="kws-case"> 区分大小写</label>
-    <label><input type="checkbox" class="kws-regex"> 正则模式</label>
-    <button class="kws-help" title="正则模式说明">?</button>
-    <button class="kws-replace-toggle" title="查找替换"><i class="fa-solid fa-right-left"></i> 替换</button>
-    <button class="kws-go"><i class="fa-solid fa-magnifying-glass"></i>搜索</button>
-  </div>
-  <div class="kwsearch-helpbox" hidden>正则模式：把关键词当成「正则表达式」来匹配，可用符号做高级/模糊搜索。例如 <code>女(性|权)</code> 同时匹配「女性」和「女权」，<code>\\d+</code> 匹配任意数字。不清楚就别勾，保持普通文字搜索即可。</div>
-  <div class="kwsearch-replace" hidden>
-    <input type="text" class="kws-replace" placeholder="替换为…（留空＝删除该词）" />
-    <button class="kws-replace-go"><i class="fa-solid fa-list-check"></i> 查找可替换项</button>
-    <div class="kws-replace-hint"><i class="fa-solid fa-triangle-exclamation"></i> 只修改勾选范围中的所选项。正则脚本仅修改「替换为」字段；保存前可备份原文。</div>
-  </div>
-  <div class="kwsearch-summary"></div>
-  <div class="kwsearch-tabs"></div>
-  <div class="kwsearch-results"></div>
- </div>
+  <footer class="kwsearch-footer kwrl-actions"></footer>
 </div>`;
 
-const KW_NIGHT_THEME = 'ocean';
-const KW_DAY_THEME = 'mist';
-
-function getTheme() {
-    const s = getStore();
-    return (s && s.theme) ? s.theme : KW_DEFAULT_THEME;
+function getColorMode() {
+    const saved = getStore()?.theme;
+    if (COLOR_MODES.some(mode => mode.id === saved)) return saved;
+    return sessionColorMode ?? 'follow';
 }
 
-function setTheme(key) {
-    const s = getStore();
-    if (s) { s.theme = key; saveStore(); }
+function nextColorMode(mode) {
+    const index = COLOR_MODES.findIndex(entry => entry.id === mode);
+    return COLOR_MODES[(index + 1) % COLOR_MODES.length];
 }
 
-function isDaytime() {
-    const h = new Date().getHours();
-    return h >= 6 && h < 18;
+function applyColorMode(panel, mode) {
+    panel.dataset.mode = mode;
+    const toggle = panel.querySelector('.kws-mode');
+    if (!toggle) return;
+    const current = COLOR_MODES.find(entry => entry.id === mode);
+    toggle.querySelector('i').className = `fa-solid ${current.icon}`;
+    toggle.querySelector('span').textContent = current.label;
+    toggle.title = `当前：${current.name}。切换到${nextColorMode(mode).name}`;
+    toggle.setAttribute('aria-label', toggle.title);
 }
 
-function resolveTheme(key) {
-    if (key === 'auto') return isDaytime() ? KW_DAY_THEME : KW_NIGHT_THEME;
-    return key;
+function syncColorMode() {
+    const mode = getColorMode();
+    document.querySelectorAll('.kwsearch-panel, .kwsearch-ball').forEach(panel => applyColorMode(panel, mode));
 }
 
-function applyTheme(panel, key) {
-    panel.setAttribute('data-theme', resolveTheme(key));
-    panel.querySelectorAll('.kws-dot').forEach(d => d.classList.toggle('on', d.dataset.t === key));
-    const auto = panel.querySelector('.kws-dot[data-t="auto"]');
-    if (auto) {
-        const day = isDaytime();
-        auto.classList.toggle('day', day);
-        auto.classList.toggle('night', !day);
-        auto.innerHTML = `<i class="fa-solid ${day ? 'fa-sun' : 'fa-moon'}"></i>`;
+function setColorMode(mode) {
+    sessionColorMode = mode;
+    const store = getStore();
+    if (store) {
+        store.theme = mode;
+        saveStore();
     }
+    syncColorMode();
+}
+
+let kwDisclosureId = 0;
+function bindDisclosure(button, section, onToggle) {
+    section.id ||= `kwsearch-disclosure-${++kwDisclosureId}`;
+    button.setAttribute('aria-controls', section.id);
+    const sync = () => button.setAttribute('aria-expanded', String(!section.hidden));
+    button.addEventListener('click', () => {
+        section.hidden = !section.hidden;
+        sync();
+        onToggle?.(!section.hidden);
+    });
+    sync();
 }
 
 const KW_CATS = [['preset', '预设条目'], ['char', '角色卡'], ['wi', '世界书'], ['chat', '聊天记录'], ['regex', '正则替换内容']];
@@ -613,16 +660,39 @@ function applyTab(panel, cat) {
     panel.querySelectorAll('.kwsearch-group').forEach(g => {
         g.style.display = (cat === 'all' || g.dataset.cat === cat) ? '' : 'none';
     });
-    panel.querySelectorAll('.kws-tab').forEach(t => t.classList.toggle('on', t.dataset.cat === cat));
+    panel.querySelectorAll('.kws-tab').forEach(t => t.setAttribute('aria-pressed', String(t.dataset.cat === cat)));
 }
 
-function renderResults(panel, groups, query) {
+function setResultSummary(summary, { icon, title, detail, stats }) {
+    const description = esc(detail);
+    summary.innerHTML = `<span class="kws-summary-icon" aria-hidden="true"><i class="fa-solid ${icon}"></i></span>
+      <span class="kws-summary-copy"><strong>${esc(title)}</strong><span class="kws-summary-detail" title="${description}">${description}</span></span>
+      <span class="kwsearch-badge">${esc(stats)}</span>`;
+}
+
+// 只滚动插件内容，不改变酒馆页面或浮窗的位置。
+function revealInWorkspace(section, previewHeight = 0) {
+    const workspace = section.closest('.kwsearch-workspace');
+    if (!workspace?.clientHeight) return;
+    const viewport = workspace.getBoundingClientRect();
+    const target = section.getBoundingClientRect();
+    const gap = 10;
+    const visibleHeight = Math.min(target.height + previewHeight, viewport.height - gap * 2);
+    if (target.top < viewport.top + gap || target.top + visibleHeight > viewport.bottom - gap) {
+        workspace.scrollTop += target.top - viewport.top - gap;
+    }
+}
+
+function renderResults(panel, result) {
+    resetResults(panel);
+    panel._kwLastSearch = result;
+    const { groups, query } = result;
     const summary = panel.querySelector('.kwsearch-summary');
     const tabsBox = panel.querySelector('.kwsearch-tabs');
     const box = panel.querySelector('.kwsearch-results');
     const grand = groups.reduce((a, g) => a + g.total, 0);
     const hits = groups.reduce((a, g) => a + g.results.length, 0);
-    summary.innerHTML = `关键词 “<b>${esc(query)}</b>” 共出现 <b>${grand}</b> 次，分布在 <b>${hits}</b> 个条目中。`;
+    setResultSummary(summary, { icon: 'fa-list-ul', title: '搜索结果', detail: `“${query}”`, stats: `${grand} 处匹配 · ${hits} 个条目` });
 
     // 只显示有结果的分组
     const shown = groups.filter(g => g.results.length > 0);
@@ -630,10 +700,10 @@ function renderResults(panel, groups, query) {
     // 分类标签卡：仅出现有结果的类别
     const present = KW_CATS.filter(([k]) => shown.some(g => g.cat === k));
     if (present.length > 0) {
-        let th = `<button class="kws-tab on" data-cat="all">全部</button>`;
+        let th = `<button type="button" class="kws-btn kws-tab" data-cat="all">全部 <span class="kws-tab-n">${hits}</span></button>`;
         for (const [k, name] of present) {
             const n = shown.filter(g => g.cat === k).reduce((a, g) => a + g.results.length, 0);
-            th += `<button class="kws-tab" data-cat="${k}">${name} <span class="kws-tab-n">${n}</span></button>`;
+            th += `<button type="button" class="kws-btn kws-tab" data-cat="${k}">${name} <span class="kws-tab-n">${n}</span></button>`;
         }
         tabsBox.innerHTML = th;
     } else {
@@ -641,20 +711,27 @@ function renderResults(panel, groups, query) {
     }
 
     const jumps = [];
+    const current = getChatLocation();
+    const currentPreset = getOpenAIPresetManager()?.getSelectedPresetName?.();
     let html = '';
     for (const g of shown) {
         html += `<div class="kwsearch-group" data-cat="${g.cat}">
-          <div class="kwsearch-group-head"><i class="fa-solid ${g.icon}"></i> ${g.label}
-            <span class="kwsearch-badge">${g.total} 次 / ${g.results.length} 条</span></div>`;
+          <div class="kwsearch-group-head"><i class="fa-solid ${g.icon}" aria-hidden="true"></i>
+            <span class="kwsearch-group-name" title="${esc(g.label)}">${esc(g.label)}</span><span class="kwsearch-badge">${g.total} 次 / ${g.results.length} 条</span></div>`;
         for (const r of g.results) {
-            let attr = '';
+            let attr = '', icon = '';
             if (r.jump) {
-                attr = ` data-jump="${jumps.length}" title="点击跳转到该位置"`;
-                jumps.push(r.jump);
+                const { type, avatar, preset } = r.jump;
+                const preview = ['embeddedWorld', 'chatArchive', 'regexReplacement'].includes(type)
+                    || (type === 'char' && (current.group || avatar !== current.avatar))
+                    || ((type === 'presetAll' || type === 'preset') && preset !== currentPreset);
+                attr = ` data-jump="${jumps.length}" role="button" tabindex="0" title="${preview ? '查看全文' : '定位到命中位置'}"`;
+                icon = ` <i class="fa-solid ${preview ? 'fa-file-lines' : 'fa-arrow-right-to-bracket'} kwsearch-jump-icon" aria-hidden="true"></i>`;
+                jumps.push({ ...r.jump, title: r.title });
             }
             html += `<div class="kwsearch-item${r.jump ? ' kwsearch-clickable' : ''}"${attr}>
               <div class="kwsearch-item-head">
-                <span class="kwsearch-title">${esc(r.title)}${r.jump ? ' <i class="fa-solid fa-arrow-right-to-bracket kwsearch-jump-icon"></i>' : ''}</span>
+                <span class="kwsearch-title" title="${esc(r.title)}">${esc(r.title)}${icon}</span>
                 <span class="kwsearch-count">×${r.count}</span>
               </div>`;
             for (const s of r.snippets) {
@@ -667,13 +744,69 @@ function renderResults(panel, groups, query) {
         }
         html += `</div>`;
     }
-    if (!shown.length) html = `<div class="kwsearch-empty">没有找到匹配的内容</div>`;
+    if (!shown.length) html = emptyResult('fa-circle-info', '没有找到匹配的内容', '试试缩短关键词或扩大搜索范围。');
     box.innerHTML = html;
     panel._kwJumps = jumps;
     applyTab(panel, 'all');
 }
 
-let kwSearching = false;
+function readSearchState(panel) {
+    const scopes = {};
+    panel.querySelectorAll('[data-scope]').forEach(cb => { scopes[cb.dataset.scope] = cb.checked; });
+    scopes.worldOneBook = panel.querySelector('.kws-world-pick').value;
+    return {
+        query: panel.querySelector('.kws-input').value.trim(),
+        scopes,
+        opts: {
+            caseSensitive: panel.querySelector('.kws-case').checked,
+            regex: panel.querySelector('.kws-regex').checked,
+        },
+    };
+}
+
+function syncQueryControls(panel) {
+    const value = panel.querySelector('.kws-input').value;
+    panel.querySelector('.kws-query-clear').hidden = !value;
+    const disabled = !value.trim() || !!panel._kwTask || !!panel._kwReplacing;
+    panel.querySelectorAll('.kws-go, .kws-replace-go').forEach(btn => { btn.disabled = disabled; });
+}
+
+function resetResults(panel) {
+    panel.querySelectorAll('.kwsearch-summary, .kwsearch-tabs, .kwsearch-results, .kwrl-actions').forEach(el => el.replaceChildren());
+    panel._kwJumps = [];
+    if (panel._kwPreviewHandler) {
+        panel.querySelector('.kws-replace').removeEventListener('input', panel._kwPreviewHandler);
+        panel._kwPreviewHandler = null;
+    }
+}
+
+function clearQuery(panel) {
+    const input = panel.querySelector('.kws-input');
+    input.value = '';
+    panel._kwTask = null; // 不让在途搜索或替换预览重新填回已经清除的结果。
+    panel._kwLastSearch = kwLastResult = null;
+    resetResults(panel);
+    panel.querySelector('.kwsearch-workspace').scrollTop = 0;
+    const { scopes, opts } = readSearchState(panel);
+    saveLastState('', scopes, opts);
+    syncQueryControls(panel);
+    input.focus({ preventScroll: true });
+}
+
+// 搜索和替换预览共用结果区；清除或关闭后，不再渲染旧请求。
+function beginPanelTask(panel) {
+    const token = Symbol();
+    panel._kwTask = token;
+    syncQueryControls(panel);
+    return {
+        active: () => panel.isConnected && panel._kwTask === token,
+        finish: () => {
+            if (panel._kwTask !== token) return;
+            panel._kwTask = null;
+            syncQueryControls(panel);
+        },
+    };
+}
 
 /* ---------- 查找替换（仅当前预设 / 当前聊天 / 当前角色卡，可勾选目标） ---------- */
 function countMatches(text, query, opts) {
@@ -722,12 +855,12 @@ function makeSnippet(text, query, opts) {
     } catch (e) { return esc(raw.slice(0, 90)); }
 }
 
-// 主题化确认框（玻璃面板，跟随主面板配色）。buttons: [{text, value, primary, danger}]
+// 确认框沿用主面板的日夜模式。buttons: [{text, value, primary, danger}]
 let kwConfirmCounter = 0;
-function kwThemedConfirm(htmlBody, buttons) {
+function kwThemedConfirm(title, htmlBody, buttons) {
     const c = ctx();
     return new Promise((resolve) => {
-        let settled = false;
+        let settled = false, choice;
         const token = String(++kwConfirmCounter);
         const finish = (value) => {
             if (settled) return;
@@ -738,24 +871,27 @@ function kwThemedConfirm(htmlBody, buttons) {
         const onClick = (event) => {
             const button = event.target.closest?.('.kwc-btn');
             const wrap = button?.closest('.kwc-panel');
-            if (!wrap || wrap.dataset.confirmToken !== token) return;
-            const choice = buttons[Number(button.dataset.i)];
+            if (!wrap || wrap.dataset.confirmToken !== token || choice) return;
+            choice = buttons[Number(button.dataset.i)];
             if (!choice) return;
             event.preventDefault();
-            finish(choice.value);
-            const dialog = wrap.closest('dialog');
-            const close = dialog?.querySelector('.popup-button-ok, .popup-button-close');
-            if (close) close.click();
+            closePanel(wrap).then(closed => finish(closed ? choice.value : undefined));
         };
-        const theme = esc(resolveTheme(getTheme()));
-        const btnHtml = buttons.map((b, i) => `<button type="button" class="kwc-btn${b.primary ? ' kwc-primary' : ''}${b.danger ? ' kwc-danger' : ''}" data-i="${i}">${esc(b.text)}</button>`).join('');
-        const html = `<div class="kwsearch-panel kwc-panel" data-theme="${theme}" data-confirm-token="${token}"><div class="kwsearch-glass"><div class="kwc-body">${htmlBody}</div><div class="kwc-actions">${btnHtml}</div></div></div>`;
+        const btnHtml = buttons.map((b, i) => `<button type="button" class="kws-btn kwc-btn${b.danger ? ' kws-danger' : b.primary ? ' kws-primary' : ''}" data-i="${i}">${esc(b.text)}</button>`).join('');
+        const html = `<div class="kwsearch-panel kwc-panel" data-mode="${getColorMode()}" data-confirm-token="${token}">
+          <header class="kwsearch-head"><div class="kwsearch-heading">
+            <span class="kwsearch-ic" aria-hidden="true"><i class="fa-solid fa-triangle-exclamation"></i></span>
+            <h2 class="kwsearch-title" title="${esc(title)}">${esc(title)}</h2>
+          </div></header>
+          <div class="kwsearch-content"><div class="kwc-body">${htmlBody}</div></div>
+          <div class="kwsearch-footer">${btnHtml}</div>
+        </div>`;
         // Bind before showing the popup: an immediate click must not get lost,
         // and a slowly mounted popup must not miss a one-shot 60ms timer.
         document.addEventListener('click', onClick);
         try {
-            Promise.resolve(c.callGenericPopup(html, c.POPUP_TYPE.TEXT, '', { allowVerticalScrolling: true, okButton: '确定' }))
-                .then(() => finish(undefined)).catch(() => finish(undefined));
+            Promise.resolve(c.callGenericPopup(html, c.POPUP_TYPE.TEXT, '', { transparent: true, okButton: '确定' }))
+                .then(() => finish(choice?.value)).catch(() => finish(undefined));
         } catch (error) { finish(undefined); }
     });
 }
@@ -877,14 +1013,34 @@ async function buildReplaceTargets(query, opts, scopes) {
     });
 }
 
-// 执行替换（按来源分组保存）
-async function applyReplaceTargets(chosen, query, replacement, opts) {
+// 浮窗打开时仍可切换聊天和角色，不能把旧预览写进新选中的对象。
+function checkReplaceContext(chosen, preview) {
     const c = ctx();
+    if (chosen.some(t => t.source === 'chat')) {
+        const current = getChatLocation(c);
+        const { file, group, avatar } = preview.location;
+        if (current.file !== file || current.group !== group || current.avatar !== avatar ||
+            c.chat !== preview.chat || chosen.some(t => t.source === 'chat' && c.chat?.[t.key]?.mes !== t.text)) {
+            throw new Error('当前聊天或消息内容已变化，请重新查找可替换项。');
+        }
+    }
+    if (chosen.some(t => t.source === 'char' || t.source === 'charbook') &&
+        c.characters?.[c.characterId] !== preview.character) {
+        throw new Error('当前角色已变化，请重新查找可替换项。');
+    }
+    return c;
+}
+
+// 执行替换（按来源分组保存）
+async function applyReplaceTargets(chosen, query, replacement, opts, preview) {
     let done = 0, charSkipped = 0, presetDirty = false, chatDirty = false, altDirty = false, charbookDirty = false;
     const worldEdits = {};
     const safeResult = await regexStore.replaceTargets(chosen.filter(t => t.source === 'regex'), chosen.filter(t => t.source === 'preset'), query, replacement, opts);
     done += safeResult.done;
     presetDirty = safeResult.presetDirty;
+    let c;
+    try { c = checkReplaceContext(chosen, preview); }
+    catch (error) { error.completed = done; throw error; }
     for (const t of chosen) {
         if (t.source === 'preset' || t.source === 'regex') {
             continue; // Already staged and safely saved above.
@@ -930,10 +1086,10 @@ async function applyReplaceTargets(chosen, query, replacement, opts) {
             }
         }
     }
+    if (chatDirty) { try { if (typeof c.saveChat === 'function') await c.saveChat(); } catch (e) { console.warn(`[${EXT_ID}] 保存聊天失败`, e); } }
     if (presetDirty) {
         try { const oai = await import('/scripts/openai.js'); if (oai && oai.promptManager && typeof oai.promptManager.render === 'function') oai.promptManager.render(); } catch (e) { /* ignore */ }
     }
-    if (chatDirty) { try { if (typeof c.saveChat === 'function') await c.saveChat(); } catch (e) { console.warn(`[${EXT_ID}] 保存聊天失败`, e); } }
     if (altDirty) {
         const ch = (c.characters || [])[c.characterId];
         try {
@@ -983,48 +1139,51 @@ async function applyReplaceTargets(chosen, query, replacement, opts) {
 
 // 点「查找可替换项」：收集目标并渲染勾选列表
 async function startReplaceFlow(panel) {
-    if (kwSearching) return;
-    const query = panel.querySelector('.kws-input').value.trim();
-    if (!query) { kwToast('请先在上方输入要替换的关键词', 'warning'); return; }
-    const replacement = panel.querySelector('.kws-replace') ? panel.querySelector('.kws-replace').value : '';
-    const opts = {
-        caseSensitive: panel.querySelector('.kws-case').checked,
-        regex: panel.querySelector('.kws-regex').checked,
-    };
-    const scopes = {};
-    panel.querySelectorAll('[data-scope]').forEach(cb => { scopes[cb.dataset.scope] = cb.checked; });
-    scopes.worldOneBook = panel.querySelector('.kws-world-pick') ? panel.querySelector('.kws-world-pick').value : '';
+    if (panel._kwTask || panel._kwReplacing) return;
+    const { query, scopes, opts } = readSearchState(panel);
+    if (!query) return;
     if (!scopes.preset && !scopes.world && !(scopes.worldOne && scopes.worldOneBook) && !scopes.chat && !scopes.char && !REGEX_SCOPES.some(s => scopes[s.key])) {
         kwToast('请先勾选当前数据范围或正则脚本范围', 'info');
         return;
     }
     try { buildRegex(query, opts); } catch (error) { kwToast('正则表达式无效：' + error.message, 'warning'); return; }
-    const btn = panel.querySelector('.kws-replace-go');
-    if (btn) btn.disabled = true;
-    let targets = [];
-    try { targets = await buildReplaceTargets(query, opts, scopes); }
-    catch (e) { console.warn(`[${EXT_ID}] 收集替换目标失败`, e); kwToast(e.message || '收集替换目标失败', 'warning'); return; }
-    finally { if (btn) btn.disabled = false; }
-    if (!targets.length) { kwToast('这些范围里没有可替换的匹配', 'info'); return; }
-    panel._kwReplaceTargets = targets;
-    panel._kwReplaceCtx = { query, replacement, opts };
-    renderReplaceList(panel, targets);
+    resetResults(panel);
+    const summary = panel.querySelector('.kwsearch-summary');
+    const task = beginPanelTask(panel);
+    summary.textContent = '正在查找可替换项…';
+    revealInWorkspace(summary);
+    const c = ctx();
+    const preview = { location: getChatLocation(c), chat: c.chat, character: c.characters?.[c.characterId] };
+    try {
+        const targets = await buildReplaceTargets(query, opts, scopes);
+        if (!task.active()) return;
+        if (!targets.length) { summary.textContent = '这些范围里没有可替换的匹配'; return; }
+        const replacement = panel.querySelector('.kws-replace').value;
+        renderReplaceList(panel, targets, { query, replacement, opts, preview });
+    } catch (error) {
+        if (!task.active()) return;
+        console.warn(`[${EXT_ID}] 收集替换目标失败`, error);
+        summary.textContent = error.message || '收集替换目标失败';
+    } finally {
+        if (task.active()) revealInWorkspace(summary, 120);
+        task.finish();
+    }
 }
 
-function renderReplaceList(panel, targets) {
+function renderReplaceList(panel, targets, { query, replacement, opts, preview }) {
     const summary = panel.querySelector('.kwsearch-summary');
     const tabs = panel.querySelector('.kwsearch-tabs');
     const box = panel.querySelector('.kwsearch-results');
+    const actions = panel.querySelector('.kwrl-actions');
     const totalHits = targets.reduce((a, t) => a + t.count, 0);
-    const { query, replacement, opts } = panel._kwReplaceCtx;
-    summary.innerHTML = `替换预览：勾选要替换的目标，共 <b>${targets.length}</b> 项 / <b>${totalHits}</b> 处`;
+    setResultSummary(summary, { icon: 'fa-right-left', title: '替换预览', detail: '勾选需要修改的条目', stats: `${totalHits} 处匹配 · ${targets.length} 个条目` });
     tabs.innerHTML = '';
 
     let html = `<div class="kwsearch-replist">
       <div class="kwrl-head">
         <label class="kwrl-all"><input type="checkbox" class="kwrl-allcb" checked> 全选</label>
-        <button type="button" class="kwrl-backup" title="下载所选目标的原始内容备份"><i class="fa-solid fa-download"></i> 备份原文</button>
-        <button class="kwrl-cancel" title="返回搜索结果"><i class="fa-solid fa-arrow-left"></i> 返回</button>
+        <button type="button" class="kws-btn kwrl-backup" title="下载所选目标的原始内容备份"><i class="fa-solid fa-download" aria-hidden="true"></i> 备份原文</button>
+        <button type="button" class="kws-btn kwrl-cancel" title="返回搜索结果"><i class="fa-solid fa-arrow-left" aria-hidden="true"></i> 返回</button>
       </div>
       <div class="kwrl-items">`;
     targets.forEach((t, idx) => {
@@ -1033,21 +1192,20 @@ function renderReplaceList(panel, targets) {
         html += `<label class="kwrl-item" ${t.source === 'regex' ? `data-regex-region="${t.regexScope}"` : ''}>
           <input type="checkbox" class="kwrl-cb" data-idx="${idx}" checked>
           <span class="kwrl-body">
-            <span class="kwrl-meta"><span class="kwrl-src kwrl-src-${t.source}">${sourceLabel}</span> <span class="kwrl-title">${esc(t.title)}</span> <span class="kwrl-cnt">×${t.count}</span></span>
+            <span class="kwrl-meta"><span class="kwrl-src kwrl-src-${t.source}">${sourceLabel}</span> <span class="kwrl-title" title="${esc(t.title)}">${esc(t.title)}</span> <span class="kwrl-cnt">×${t.count}</span></span>
             ${owner}
             <span class="kwrl-snip">${t.source === 'regex' ? '<span class="kwrl-preview-label">原内容</span>' : ''}${makeSnippet(t.text, query, opts)}</span>
             ${t.source === 'regex' ? `<span class="kwrl-after"><span class="kwrl-preview-label">替换后</span><span data-preview-idx="${idx}"></span></span>` : ''}
           </span>
         </label>`;
     });
-    html += `</div>
-      <button class="kwrl-go"><i class="fa-solid fa-right-left"></i> 替换所选（<span class="kwrl-n">${targets.length}</span>）</button>
-    </div>`;
-    box.innerHTML = html;
+    box.innerHTML = html + '</div></div>';
+    actions.innerHTML = `<button type="button" class="kws-btn kws-danger kwrl-go">替换所选（<span class="kwrl-n">${targets.length}</span>）</button>`;
 
     const allcb = box.querySelector('.kwrl-allcb');
     const cbs = Array.from(box.querySelectorAll('.kwrl-cb'));
-    const nSpan = box.querySelector('.kwrl-n');
+    const button = actions.querySelector('.kwrl-go');
+    const nSpan = button.querySelector('.kwrl-n');
     const upd = () => {
         const n = cbs.filter(c => c.checked).length;
         nSpan.textContent = n;
@@ -1057,8 +1215,10 @@ function renderReplaceList(panel, targets) {
     allcb.addEventListener('change', () => { cbs.forEach(c => { c.checked = allcb.checked; }); upd(); });
     cbs.forEach(c => c.addEventListener('change', upd));
     box.querySelector('.kwrl-cancel').addEventListener('click', () => {
-        if (kwLastGroups) renderResults(panel, kwLastGroups, kwLastQuery);
-        else { box.innerHTML = ''; summary.innerHTML = ''; }
+        if (panel._kwLastSearch) {
+            renderResults(panel, panel._kwLastSearch);
+            revealInWorkspace(summary, 108);
+        } else resetResults(panel);
     });
     const replacementInput = panel.querySelector('.kws-replace');
     const updatePreviews = () => {
@@ -1074,8 +1234,6 @@ function renderReplaceList(panel, targets) {
             } catch (error) { element.textContent = error.message; }
         });
     };
-    if (panel._kwPreviewInput && panel._kwPreviewHandler) panel._kwPreviewInput.removeEventListener('input', panel._kwPreviewHandler);
-    panel._kwPreviewInput = replacementInput;
     panel._kwPreviewHandler = updatePreviews;
     replacementInput?.addEventListener('input', updatePreviews);
     updatePreviews();
@@ -1092,7 +1250,7 @@ function renderReplaceList(panel, targets) {
         document.body.appendChild(link); link.click(); link.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
-    box.querySelector('.kwrl-go').addEventListener('click', async () => {
+    button.addEventListener('click', async () => {
         if (panel._kwReplacing) return;
         const chosen = cbs.filter(c => c.checked).map(c => targets[+c.dataset.idx]);
         if (!chosen.length) { kwToast('请至少勾选一项', 'info'); return; }
@@ -1106,25 +1264,30 @@ function renderReplaceList(panel, targets) {
         const msg = `将把「<b>${esc(query)}</b>」替换为「<b>${esc(liveRepl) || '（空，即删除该词）'}</b>」<br><br>`
             + `来源：<b>${regions.map(esc).join(' / ')}</b><br>所选 <b>${chosen.length}</b> 项，共 <b>${hits}</b> 处。<br><br>`
             + `<b>会直接修改并保存，无法自动撤销，建议先备份原文。</b><br>正则脚本仅修改「替换为」字段。确定替换？`;
-        const button = box.querySelector('.kwrl-go');
         panel._kwReplacing = true; button.disabled = true;
+        syncQueryControls(panel);
+        let refresh = false;
         try {
-            const ok = await kwThemedConfirm(msg, [
+            checkReplaceContext(chosen, preview);
+            const ok = await kwThemedConfirm('确认替换', msg, [
                 { text: '取消', value: false },
                 { text: '替换所选', value: true, primary: true, danger: true },
             ]);
             if (!ok) return;
-            const r = await applyReplaceTargets(chosen, query, liveRepl, opts);
+            checkReplaceContext(chosen, preview);
+            const r = await applyReplaceTargets(chosen, query, liveRepl, opts, preview);
             let tip = `已替换 ${r.done} 处`;
             if (r.charSkipped) tip += `；角色卡 ${r.charSkipped} 处在未打开的高级定义里已跳过（先打开一次角色「高级定义」再替换）`;
             kwToast(tip, r.charSkipped ? 'warning' : 'success');
-            doSearch(panel);
+            refresh = panel.isConnected && panel.querySelector('.kws-input').value.trim() === query;
         } catch (e) {
             console.warn(`[${EXT_ID}] 替换保存失败`, e);
             const partial = e.completed ? `已有 ${e.completed} 处完成保存；其余来源未全部保存。` : '';
             kwToast(partial + (e.message || '替换保存失败，请保留预览并重新查找。'), 'warning');
         } finally {
             panel._kwReplacing = false; button.disabled = false;
+            syncQueryControls(panel);
+            if (refresh) doSearch(panel);
         }
     });
     upd();
@@ -1132,40 +1295,30 @@ function renderReplaceList(panel, targets) {
 
 
 async function doSearch(panel) {
-    if (kwSearching) return;
-    const query = panel.querySelector('.kws-input').value.trim();
+    if (panel._kwTask || panel._kwReplacing) return;
+    const { query, scopes, opts } = readSearchState(panel);
     if (!query) return;
-
-    const scopes = {};
-    panel.querySelectorAll('[data-scope]').forEach(cb => { scopes[cb.dataset.scope] = cb.checked; });
-    scopes.worldOneBook = panel.querySelector('.kws-world-pick') ? panel.querySelector('.kws-world-pick').value : '';
-    const opts = {
-        caseSensitive: panel.querySelector('.kws-case').checked,
-        regex: panel.querySelector('.kws-regex').checked,
-    };
-
+    resetResults(panel);
     const summary = panel.querySelector('.kwsearch-summary');
-    const goBtn = panel.querySelector('.kws-go');
-    panel.querySelector('.kwsearch-results').innerHTML = '';
+    const task = beginPanelTask(panel);
     summary.textContent = '搜索中…';
-    kwSearching = true;
-    goBtn.disabled = true;
+    revealInWorkspace(summary);
     try {
-        const onProgress = (stage) => { summary.textContent = `搜索中… ${stage}`; };
-        const groups = await runSearch(query, scopes, opts, onProgress);
-        renderResults(panel, groups, query);
-        // 记录历史 + 上次状态 + 缓存结果
+        const groups = await runSearch(query, scopes, opts, stage => {
+            if (task.active()) summary.textContent = `搜索中… ${stage}`;
+        });
+        if (!task.active()) return;
+        const result = { groups, query, opts };
+        renderResults(panel, result);
+        kwLastResult = result;
         addHistory(query);
         saveLastState(query, scopes, opts);
-        kwLastGroups = groups;
-        kwLastQuery = query;
-        kwLastOpts = opts;
         renderHistory(panel);
-    } catch (e) {
-        summary.innerHTML = `<span class="kwsearch-error">${esc(e.message)}</span>`;
+    } catch (error) {
+        if (task.active()) summary.innerHTML = `<span class="kwsearch-error">${esc(error.message)}</span>`;
     } finally {
-        kwSearching = false;
-        goBtn.disabled = false;
+        if (task.active()) revealInWorkspace(summary, 108);
+        task.finish();
     }
 }
 
@@ -1174,12 +1327,13 @@ function renderHistory(panel) {
     const box = panel.querySelector('.kwsearch-history');
     if (!box) return;
     const h = getHistory();
-    if (!h.length) { box.innerHTML = ''; return; }
-    let html = '<span class="kws-hist-label">最近</span>';
+    box.hidden = !h.length;
+    if (!h.length) { box.replaceChildren(); return; }
+    let html = '<span class="kws-hist-label">最近</span><div class="kws-hist-list" role="group" aria-label="最近搜索，可横向滚动">';
     for (const q of h) {
-        html += `<span class="kws-hist-chip" data-q="${esc(q)}"><span class="kws-hist-q">${esc(q)}</span><i class="fa-solid fa-xmark kws-hist-del" title="删除"></i></span>`;
+        html += `<span class="kws-hist-chip" data-q="${esc(q)}"><button type="button" class="kws-hist-q" title="${esc(q)}">${esc(q)}</button><button type="button" class="kws-hist-del" aria-label="删除记录：${esc(q)}" title="删除"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></span>`;
     }
-    html += '<span class="kws-hist-clear" title="清空全部">清空</span>';
+    html += '</div><button type="button" class="kws-hist-clear" aria-label="清空历史记录" title="清空全部">清空</button>';
     box.innerHTML = html;
 }
 
@@ -1225,96 +1379,258 @@ function flash(el) {
     setTimeout(() => el.classList.remove('kwsearch-flash'), 2000);
 }
 
-function jumpTo(jump, panel) {
-    // 先关闭搜索弹窗，露出目标
-    try {
-        const dlg = panel.closest('dialog');
-        const ok = dlg && dlg.querySelector('.popup-button-ok');
-        if (ok) ok.click();
-        else if (panel.closest('.kwsearch-modal')) panel.closest('.kwsearch-modal').remove();
-    } catch (e) { /* ignore */ }
-    setTimeout(() => {
-        Promise.resolve(doJump(jump)).catch(err => {
-            console.warn(`[${EXT_ID}] 跳转失败`, jump, err);
-            kwToast('未能自动定位，请手动查找该条目', 'warning');
-        });
-    }, 300);
+let kwSearchWindow;
+let kwViewer;
+let kwWindowTitleId = 0;
+const kwFloatingWindows = new WeakMap();
+
+function closeOnEscape(event, close) {
+    if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    close();
 }
 
-async function doJump(jump) {
+function mountFloatingPanel(panel) {
+    const header = panel.querySelector('.kwsearch-head');
+    const title = header.querySelector('.kwsearch-title');
+    title.id = `kwsearch-window-title-${++kwWindowTitleId}`;
+    panel.classList.add('kwsearch-window');
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-labelledby', title.id);
+    panel.addEventListener('keydown', event => closeOnEscape(event, () => closePanel(panel)));
+    const movement = positionFloatingWindow(panel, header, centerFloatingWindow);
+    kwFloatingWindows.set(panel, movement);
+    document.body.append(panel);
+    movement.sync();
+    return movement;
+}
+
+function closePanel(panel) {
+    if (panel === kwSearchWindow?.panel) {
+        kwSearchWindow.close();
+        return Promise.resolve(true);
+    }
+    const movement = kwFloatingWindows.get(panel);
+    if (movement) {
+        movement.dispose();
+        kwFloatingWindows.delete(panel);
+        panel.remove();
+        if (panel === kwViewer) kwViewer = null;
+        return Promise.resolve(true);
+    }
+    const dialog = panel.closest('dialog');
+    const button = dialog?.querySelector('.popup-button-ok, .popup-button-close');
+    if (button) button.click();
+    else if (dialog?.open) dialog.close();
+    return dialog ? waitFor(() => !dialog.open) : Promise.resolve(true);
+}
+
+async function jumpTo(jump, panel) {
+    if (panel._kwJumping || !panel._kwLastSearch) return;
+    panel._kwJumping = true;
+    const { query, opts } = panel._kwLastSearch;
+    const match = { query, opts, panel }; // 始终用这条结果的搜索条件，不能用输入框里正在编辑的内容。
+    try {
+        if (panel !== kwSearchWindow?.panel) return;
+        kwSearchWindow.minimize(false);
+        clearJumpHighlight();
+        await doJump(jump, match);
+    } catch (error) {
+        console.warn(`[${EXT_ID}] 跳转失败`, jump, error);
+        kwToast('未能自动定位，请手动查找该条目', 'warning');
+    } finally { panel._kwJumping = false; }
+}
+
+async function doJump(jump, match) {
     switch (jump.type) {
-        case 'chat': return jumpChat(jump.mesid);
-        case 'chatfile': return jumpChatFile(jump.file, jump.mesid);
-        case 'wi': return jumpWorldInfo(jump.book, jump.uid);
-        case 'preset': return jumpPreset(jump.identifier, jump.name, jump.idx);
-        case 'presetAll': return jumpPresetGlobal(jump);
-        case 'regexReplacement': return showRegexReplacementViewer(jump.target);
-        case 'char': return jumpChar(jump.field);
+        case 'chat': return jumpChat(jump, match);
+        case 'chatfile': return jumpChatFile(jump, match);
+        case 'chatArchive': return showChatArchive(jump, match);
+        case 'wi': return jumpWorldInfo(jump, match);
+        case 'embeddedWorld': return showEmbeddedWorld(jump, match);
+        case 'preset':
+        case 'presetAll': return jumpPresetGlobal(jump, match);
+        case 'regexReplacement': return showRegexReplacementViewer(jump, match);
+        case 'char': return jumpChar(jump, match);
     }
 }
 
-// 确保目标楼层已渲染（懒加载/高处/隐藏楼层先补出来）
-async function ensureMessageRendered(mesid) {
-    const sel = `.mes[mesid="${mesid}"]`;
-    let el = document.querySelector(sel);
-    if (el) return el;
-    // 一次性把更早的楼层全部补出来
+function isVisible(el) {
+    return !!el?.getClientRects().length && el.getBoundingClientRect().height > 0 && getComputedStyle(el).visibility === 'visible';
+}
+
+function scrollToTarget(el) {
+    el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+}
+
+function revealMatchInField(field, match) {
+    if (!match.panel.isConnected || !match.panel.hidden) return;
+    scrollToTarget(field);
+    flash(field);
+    if (!highlightField(field, buildRegex(match.query, match.opts))) {
+        kwToast('已定位，但正文已无匹配。请重新搜索。', 'info');
+    }
+}
+
+// 只补到目标所在楼层，避免为一次跳转渲染整个长聊天。
+async function ensureMessageRendered(mesid, isCurrent) {
+    const chat = document.getElementById('chat');
+    if (!chat || !isCurrent()) return null;
+    const getMessage = () => chat.querySelector(`.mes[mesid="${mesid}"]`);
+    if (getMessage()) return getMessage();
     try {
-        const m = await import('/script.js');
-        if (typeof m.showMoreMessages === 'function') await m.showMoreMessages(Number.MAX_SAFE_INTEGER);
-    } catch (e) { console.warn(`[${EXT_ID}] showMoreMessages 调用失败，改用按钮`, e); }
-    el = document.querySelector(sel);
-    if (el) return el;
-    // 兜底：反复点「显示更多消息」按钮
-    for (let i = 0; i < 40 && !el; i++) {
+        const host = await import('/script.js');
+        if (!isCurrent()) return null;
+        const first = Number(chat.querySelector('.mes[mesid]')?.getAttribute('mesid') ?? ctx().chat?.length);
+        if (first > mesid) await host.showMoreMessages?.(first - mesid);
+    } catch (error) { console.warn(`[${EXT_ID}] 加载旧消息失败，改用按钮`, error); }
+    for (let i = 0; isCurrent() && i < 40 && !getMessage(); i++) {
         const btn = document.getElementById('show_more_messages');
         if (!btn) break;
+        const first = chat.querySelector('.mes[mesid]');
         btn.click();
-        await waitFor(() => document.querySelector(sel) || !document.getElementById('show_more_messages'), 350);
-        el = document.querySelector(sel);
+        if (!await waitFor(() => getMessage() || !isCurrent() || chat.querySelector('.mes[mesid]') !== first, 700)) break;
     }
-    return el;
+    return isCurrent() ? getMessage() : null;
 }
 
-async function jumpChat(mesid) {
-    const el = await ensureMessageRendered(mesid);
-    if (!el) { kwToast('没找到这条消息（可能已不在当前聊天）', 'warning'); return; }
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    flash(el);
+async function jumpChat({ mesid, title, location }, match) {
+    const isCurrent = () => {
+        const now = getChatLocation();
+        return now.file === location.file && now.group === location.group && (now.group || now.avatar === location.avatar);
+    };
+    if (!isCurrent()) {
+        kwToast('当前聊天已切换，请重新搜索后再定位', 'warning');
+        return;
+    }
+    const message = await ensureMessageRendered(mesid, isCurrent);
+    if (!match.panel.isConnected || !match.panel.hidden) return;
+    if (!isCurrent()) { kwToast('当前聊天已切换，请重新搜索后再定位', 'warning'); return; }
+    const editor = message?.querySelector('.edit_textarea');
+    const raw = ctx().chat?.[mesid]?.mes;
+    const regex = buildRegex(match.query, match.opts);
+    if (isVisible(editor) && regex.test(editor.value)) {
+        revealMatchInField(editor, match);
+        return;
+    }
+    if (isVisible(message)) {
+        scrollToTarget(message);
+        flash(message);
+        if (highlightMessage(message, regex)) return;
+    }
+    // Markdown、宏或输出正则可能让原文命中不在渲染结果里；不进入编辑模式、不改原文。
+    regex.lastIndex = 0;
+    if (typeof raw === 'string' && regex.test(raw)) {
+        return showTextViewer({ title, source: '聊天消息原文', text: raw, match });
+    }
+    kwToast('该消息已不在当前聊天，或正文已无匹配。请重新搜索。', 'info');
 }
 
-// 跳到该角色某个聊天存档的具体楼层（非当前存档先打开，再定位楼层）
-async function jumpChatFile(file, mesid) {
+async function jumpChatFile(jump, match) {
+    const { avatar, file, mesid, title } = jump;
     const c = ctx();
-    const cur = (typeof c.getCurrentChatId === 'function') ? c.getCurrentChatId() : null;
-    if (cur !== file) {
-        if (typeof c.openCharacterChat !== 'function') { kwToast('未能打开该聊天存档', 'warning'); return; }
-        try { await c.openCharacterChat(file); }
-        catch (e) { console.warn(`[${EXT_ID}] 打开聊天存档失败`, file, e); kwToast('未能打开该聊天存档', 'warning'); return; }
-        await waitFor(() => (typeof c.getCurrentChatId === 'function' ? c.getCurrentChatId() === file : true), 5000);
-        await waitFor(() => document.querySelector('.mes[mesid]'), 3000); // 等新聊天渲染
+    const now = getChatLocation(c);
+    if (now.avatar !== avatar || now.group || (now.file !== file && typeof c.openCharacterChat !== 'function')) {
+        const messages = await readChatArchive(jump);
+        return showTextViewer({ title, source: '聊天存档 · 消息原文', text: messages[mesid]?.mes, match });
     }
-    if (typeof mesid === 'number') {
-        const el = await ensureMessageRendered(mesid);
-        if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); flash(el); return; }
-    }
-    kwToast('已打开该聊天存档（未定位到具体楼层）', 'info');
+    if (now.file !== file) await c.openCharacterChat(file);
+    return jumpChat({ mesid, title, location: { file, avatar, group: null } }, match);
 }
 
-async function jumpWorldInfo(book, uid) {
+async function showChatArchive(jump, match) {
+    const messages = await readChatArchive(jump);
+    return showTextViewer({ title: jump.title, source: '聊天存档', text: archiveText(messages), match });
+}
+
+async function showEmbeddedWorld(jump, match) {
+    const ch = ctx().characters?.find(ch => ch?.avatar === jump.avatar);
+    const entry = ch?.data?.character_book?.entries?.[jump.key];
+    return showTextViewer({ title: jump.title, source: '角色内嵌世界书', text: entry?.content, match });
+}
+
+// 翻页用酒馆当前排序和每页数量，不改排序/分页设置。
+async function worldEntryOnPage(pagination, world, data, uid, findEntry) {
+    if (!pagination?.data('pagination')?.initialized) return null;
+    const hasUid = entries => entries?.some(entry => String(entry?.uid) === uid);
+    if (hasUid(pagination.pagination('getCurrentPageData'))) return waitFor(findEntry);
+    const perPage = Number(pagination.find('.J-paginationjs-size-select').val());
+    const currentPage = pagination.pagination('getCurrentPageNum');
+    const pageCount = pagination.pagination('getTotalPage');
+    let page = 0;
+    if (Number.isFinite(perPage) && perPage > 0 && typeof world?.sortWorldInfoEntries === 'function') {
+        const entries = Object.values(data.entries).filter(e => e && typeof e === 'object' && !Array.isArray(e));
+        const sorted = world.sortWorldInfoEntries(entries);
+        const index = sorted.findIndex(entry => String(entry.uid) === uid);
+        if (index >= 0) page = Math.floor(index / perPage) + 1;
+    }
+    // Pagination.js 的自定义回调可检查页面数据而无需创建一整页编辑器。
+    const contains = n => {
+        let found = false;
+        pagination.pagination('go', [n, entries => { found = hasUid(entries); }]);
+        return found;
+    };
+    if (page < 1 || page > pageCount || !contains(page)) {
+        page = 0;
+        for (let n = 1; n <= pageCount; n++) {
+            if (n !== currentPage && contains(n)) { page = n; break; }
+        }
+    }
+    pagination.pagination(page || currentPage);
+    return page ? waitFor(findEntry) : null;
+}
+
+async function jumpWorldInfo(jump, match) {
+    const { book, title } = jump;
     const $ = window.jQuery;
-    if (!$) return;
-    // 复刻 openWorldInfoEditor：打开世界书抽屉 + 选中对应书
-    if (!$('#WorldInfo').is(':visible')) $('#WIDrawerIcon').trigger('click');
-    const names = ctx().getWorldInfoNames ? ctx().getWorldInfoNames() : (window.world_names || []);
-    const index = names.indexOf(book);
-    if (index < 0) { kwToast(`没找到世界书：${book}`, 'warning'); return; }
-    $('#world_editor_select').val(index).trigger('change');
-    const sel = `#world_popup_entries_list [uid="${uid}"]`;
-    const el = await waitFor(() => document.querySelector(sel), 5000);
-    if (!el) { kwToast('已打开世界书，请在其中查找该条目', 'info'); return; }
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    flash(el);
+    const c = ctx();
+    const world = await import('/scripts/world-info.js').catch(() => null);
+    const data = await (c.loadWorldInfo || world?.loadWorldInfo)?.(book);
+    const savedEntry = data?.entries?.[jump.uid];
+    if (!savedEntry) { kwToast('世界书条目已不存在，请重新搜索', 'warning'); return; }
+    const preview = () => showTextViewer({ title, source: '世界书条目原文', text: savedEntry.content, match });
+    const uid = String(savedEntry.uid ?? jump.uid);
+    const editor = document.getElementById('world_editor_select');
+    const list = document.getElementById('world_popup_entries_list');
+    if (!$ || !editor || !list || !getAllWorldNames().includes(book)) return preview();
+    const isSelected = () => editor.selectedOptions[0]?.textContent === book;
+    const findEntry = () => isSelected() && Array.from(list.children).find(el => el.getAttribute('uid') === uid);
+    const pagination = $('#world_info_pagination');
+    const previousPage = pagination.children('.paginationjs')[0];
+    const previousEntry = list.firstElementChild;
+    let entry = findEntry();
+    const filter = document.getElementById('world_info_search');
+    if (!isSelected() || (!entry && (filter?.value || !list.children.length))) {
+        if (typeof world?.openWorldInfoEditor === 'function') world.openWorldInfoEditor(book);
+        else {
+            if (!isVisible(document.getElementById('WorldInfo'))) document.getElementById('WIDrawerIcon')?.click();
+            const option = Array.from(editor.options).find(option => option.textContent === book);
+            if (!option) return preview();
+            $(editor).val(option.value).trigger('change');
+        }
+        // 选书下拉会先更新；等新列表挂载，不能拿到前一本书同 UID 的条目。
+        if (!await waitFor(() => isSelected() && list.children.length &&
+            (previousPage ? pagination.children('.paginationjs')[0] !== previousPage : list.firstElementChild !== previousEntry))) return preview();
+        entry = findEntry();
+    } else if (!isVisible(document.getElementById('WorldInfo'))) {
+        document.getElementById('WIDrawerIcon')?.click();
+    }
+    if (!entry) {
+        try { entry = await worldEntryOnPage(pagination, world, data, uid, findEntry); }
+        catch (error) { console.warn(`[${EXT_ID}] 世界书翻页失败，使用原文预览`, error); }
+    }
+    if (!entry) return preview();
+    const selector = 'textarea[name="content"], textarea.world_entry_content';
+    const toggle = entry.querySelector('.inline-drawer-toggle');
+    if (!isVisible(entry.querySelector(selector)) && toggle && !toggle.classList.contains('up')) toggle.click();
+    const field = await waitFor(() => {
+        if (findEntry() !== entry || $(entry).find('.inline-drawer-content:animated').length) return null;
+        const el = entry.querySelector(selector);
+        return isVisible(el) ? el : null;
+    });
+    if (!field) return preview();
+    revealMatchInField(field, match);
 }
 
 // 在提示词管理器列表里按 identifier 精确找条目（避开选择器转义问题）
@@ -1325,148 +1641,126 @@ function findPresetItem(identifier) {
         .find(el => el.getAttribute('data-pm-identifier') === identifier) || null;
 }
 
-async function jumpPreset(identifier, name, idx) {
+function findMatchingPrompt(prompts, jump, match) {
+    const { identifier, idx } = jump;
+    const candidates = prompts.filter(p => p && !p.marker && p.identifier === identifier);
+    const regex = buildRegex(match.query, match.opts);
+    const matches = p => p?.content && (regex.lastIndex = 0, regex.test(p.content));
+    const atIndex = prompts[idx];
+    if (candidates.includes(atIndex) && atIndex.name === jump.name && matches(atIndex)) return atIndex;
+    return candidates.find(p => p.name === jump.name && matches(p)) || candidates.find(matches)
+        || (candidates.includes(atIndex) ? atIndex : candidates.find(p => p.name === jump.name) || candidates[0]);
+}
+
+const PRESET_CONTENT = '#completion_prompt_manager_popup_entry_form_prompt';
+async function jumpPreset(jump, match) {
     const prompts = getPresetPrompts();
-
-    // 解析「搜索时真正命中的那条」——处理 identifier 重复/为空、内容为空的情况
-    let target = null;
-    // 1) 优先按下标精确定位（同一预设、未重排时最准）
-    if (typeof idx === 'number' && prompts[idx] && (prompts[idx].identifier === identifier || identifier == null)) {
-        target = prompts[idx];
-    }
-    // 2) 按 identifier 解析；重名时优先「内容包含上次关键词」的那条，其次内容非空
-    if (!target) {
-        const cands = prompts.filter(p => p && p.identifier === identifier);
-        if (!cands.length) {
-            kwToast(`「${name || identifier}」已不在当前预设里（可能预设已切换），请重新搜索后再跳转`, 'warning');
-            return;
-        }
-        let re = null;
-        try { if (kwLastQuery) re = buildRegex(kwLastQuery, kwLastOpts); } catch (e) { re = null; }
-        target = (re && cands.find(p => p.content && (re.lastIndex = 0, re.test(`${p.content}`))))
-            || cands.find(p => p.content)
-            || cands[0];
-    }
-
-    // 确保提示词管理器已渲染（编辑表单元素存在）
+    const target = findMatchingPrompt(prompts, jump, match);
+    if (!target) { kwToast('该预设条目已不存在，请重新搜索', 'warning'); return; }
     const icon = document.getElementById('leftNavDrawerIcon');
-    if (icon && icon.classList.contains('closedIcon')) icon.click();
-    await waitFor(() => document.getElementById('completion_prompt_manager_list'), 4000);
-
-    const item = findPresetItem(target.identifier || identifier);
-    if (item) { item.scrollIntoView({ behavior: 'smooth', block: 'center' }); flash(item); }
-
-    // 用「命中的具体条目对象」程序化载入编辑表单：即使 identifier 重复，也能显示正确内容
+    if (icon?.classList.contains('closedIcon')) icon.click();
+    const getField = () => {
+        const el = document.querySelector(PRESET_CONTENT);
+        return isVisible(el) && !window.jQuery(el).parents('.drawer-content:animated').length ? el : null;
+    };
+    // 直接载入命中的条目对象，避免 identifier 重复时打开另一条。
     try {
-        const mod = await import('/scripts/openai.js');
-        const pm = mod && mod.promptManager;
-        if (pm && typeof pm.loadPromptIntoEditForm === 'function') {
-            if (typeof pm.clearEditForm === 'function') pm.clearEditForm();
-            if (typeof pm.clearInspectForm === 'function') pm.clearInspectForm();
+        const { promptManager: pm } = await import('/scripts/openai.js');
+        if (pm?.loadPromptIntoEditForm && pm?.showPopup) {
+            pm.clearEditForm?.();
+            pm.clearInspectForm?.();
             pm.loadPromptIntoEditForm(target);
             pm.showPopup();
-            return;
+            const field = await waitFor(getField);
+            if (field) return revealMatchInField(field, match);
         }
-    } catch (e) {
-        console.warn(`[${EXT_ID}] 打开预设编辑表单失败`, e);
+    } catch (error) { console.warn(`[${EXT_ID}] 打开预设编辑表单失败`, error); }
+    const unique = prompts.filter(p => p?.identifier === target.identifier).length === 1;
+    const edit = unique && findPresetItem(target.identifier)?.querySelector('.prompt-manager-edit-action');
+    if (edit) {
+        edit.click();
+        const field = await waitFor(getField);
+        if (field) return revealMatchInField(field, match);
     }
-
-    // 兜底：点列表项的编辑铅笔
-    if (item) {
-        const edit = item.querySelector('.prompt-manager-edit-action');
-        if (edit) { edit.click(); return; }
-    }
-    kwToast(`请在「AI 响应配置 → 提示词管理器」中查看：${name || identifier}`, 'info');
+    return showTextViewer({ title: jump.title, source: '提示词原文', text: target.content, match });
 }
 
-// 把文本里的匹配高亮（转义安全）
-function highlightHtml(text, query, opts) {
-    if (!query) return esc(text);
-    let re;
-    try { re = buildRegex(query, opts || {}); } catch (e) { return esc(text); }
-    re.lastIndex = 0;
-    let out = '', last = 0, m, guard = 0;
-    while ((m = re.exec(text)) !== null && guard++ < 8000) {
-        if (m.index < last) { re.lastIndex = last + 1; continue; }
-        out += esc(text.slice(last, m.index)) + '<mark>' + esc(m[0]) + '</mark>';
-        last = m.index + (m[0].length || 0);
-        if (m[0].length === 0) re.lastIndex++;
+// 高亮的是原始文本，不解释 HTML、宏或 Markdown。
+function highlightHtml(raw, { query, opts }) {
+    const text = `${raw ?? ''}`;
+    const regex = buildRegex(query, opts);
+    let out = '', last = 0, hit, count = 0;
+    while (count < 8000 && (hit = regex.exec(text))) {
+        const mark = hit[0] ? `<mark>${esc(hit[0])}</mark>` : '<mark class="kwsearch-zero-hit" aria-label="零宽匹配"></mark>';
+        out += esc(text.slice(last, hit.index)) + mark;
+        last = regex.lastIndex;
+        if (!hit[0]) regex.lastIndex++;
+        count++;
     }
-    out += esc(text.slice(last));
-    return out;
+    return out + esc(text.slice(last));
 }
 
-// 跳转到「全部预设」里的条目
-async function jumpPresetGlobal(jump) {
-    const pm = getOpenAIPresetManager();
-    if (!pm) { kwToast('未找到预设管理器，无法跳转', 'warning'); return; }
-    const curName = (typeof pm.getSelectedPresetName === 'function') ? pm.getSelectedPresetName() : null;
-    // 已是当前预设：直接在原生编辑器中定位
-    if (jump.preset === curName) { return jumpPreset(jump.identifier, jump.name); }
-    // 其它预设：默认只读查看，不切换
-    return showPresetEntryViewer(jump);
-}
-
-// 只读查看其它预设的某条条目内容（不切换预设）
-function showPresetEntryViewer(jump) {
-    const c = ctx();
-    const pm = getOpenAIPresetManager();
-    let content = '', role = '';
-    try {
-        const preset = pm && pm.getCompletionPresetByName(jump.preset);
-        const p = (preset && Array.isArray(preset.prompts)) ? preset.prompts.find(x => x.identifier === jump.identifier) : null;
-        if (p) { content = `${p.content || ''}`; role = p.role || ''; }
-    } catch (e) { console.warn(`[${EXT_ID}] 读取预设条目失败`, e); }
-
-    const html = `<div class="kwsearch-panel kwv-panel" data-theme="${esc(resolveTheme(getTheme()))}">
-      <div class="kwsearch-glass">
-        <div class="kwv-head">
-          <span class="kwv-preset"><i class="fa-solid fa-layer-group"></i> ${esc(jump.preset)}</span>
-          <span class="kwv-name">${esc(jump.name || jump.identifier)}</span>
-          ${role ? `<span class="kwv-role">${esc(role)}</span>` : ''}
-          <button class="kwv-close" title="关闭"><i class="fa-solid fa-xmark"></i></button>
+// 不能直接打开原生编辑框的结果共用只读查看器，自动滚到第一处高亮。
+function showTextViewer({ title, source, text, match, onEdit }) {
+    if (!match.panel.isConnected || !match.panel.hidden) return; // 跳转加载期间已关闭或恢复搜索，不再弹出旧预览。
+    if (text == null) { kwToast('该条目已不存在，请重新搜索', 'warning'); return; }
+    if (kwViewer) closePanel(kwViewer);
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = `<div class="kwsearch-panel kwv-panel" data-mode="${getColorMode()}">
+      <header class="kwsearch-head">
+        <div class="kwsearch-heading">
+          <span class="kwsearch-ic" aria-hidden="true"><i class="fa-solid fa-file-lines"></i></span>
+          <div class="kwv-heading">
+            <span class="kwv-preset" title="${esc(source)}">${esc(source)} · 只读预览</span>
+            <h2 class="kwsearch-title" title="${esc(title)}">${esc(title)}</h2>
+          </div>
         </div>
-        <div class="kwv-body">${content ? highlightHtml(content, kwLastQuery, kwLastOpts) : '<span class="kwv-empty">（该条目无内容或未找到）</span>'}</div>
-        <div class="kwv-actions">
-          <button class="kwv-switch"><i class="fa-solid fa-arrow-right-arrow-left"></i> 切换到此预设并编辑</button>
-        </div>
-      </div>
+        <button type="button" class="kws-btn kws-icon-btn kwv-close" title="关闭" aria-label="关闭"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
+      </header>
+      <div class="kwsearch-content kwv-body" tabindex="0">${text ? highlightHtml(text, match) : '<span class="kwv-empty">（该条目无内容）</span>'}</div>
+      ${onEdit ? `<div class="kwsearch-footer"><button type="button" class="kws-btn kws-primary kwv-switch"><i class="fa-solid fa-right-left" aria-hidden="true"></i> 切换到此预设并编辑</button></div>` : ''}
     </div>`;
+    const viewer = wrapper.firstElementChild;
+    viewer.querySelector('.kwv-close').addEventListener('click', () => closePanel(viewer));
+    viewer.querySelector('.kwv-switch')?.addEventListener('click', async () => {
+        try { if (await closePanel(viewer)) await onEdit(); }
+        catch (error) {
+            console.warn(`[${EXT_ID}] 转到原生编辑器失败`, error);
+            kwToast('无法打开目标编辑器，请重新搜索', 'warning');
+        }
+    }, { once: true });
+    kwViewer = viewer;
+    mountFloatingPanel(viewer);
+    const body = viewer.querySelector('.kwv-body');
+    const first = body.querySelector('mark');
+    if (first) body.scrollTop = first.getBoundingClientRect().top - body.getBoundingClientRect().top - body.clientHeight / 4;
+    viewer.querySelector('.kwv-close').focus({ preventScroll: true });
+}
 
-    try {
-        c.callGenericPopup(html, c.POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, okButton: '关闭' });
-    } catch (e) {
-        console.warn(`[${EXT_ID}] 打开查看器失败`, e);
-        kwToast('打开查看器失败', 'warning');
-        return;
-    }
-    // 渲染后绑定按钮
-    setTimeout(() => {
-        const sw = document.querySelector('.kwv-switch');
-        const cl = document.querySelector('.kwv-close');
-        const closePopup = (el) => {
-            const dlg = el && el.closest('dialog');
-            const ok = dlg && (dlg.querySelector('.popup-button-ok') || dlg.querySelector('.popup-button-close'));
-            if (ok) ok.click();
-        };
-        if (cl) cl.addEventListener('click', () => closePopup(cl), { once: true });
-        if (sw) sw.addEventListener('click', async () => { closePopup(sw); await switchPresetThenJump(jump); }, { once: true });
-    }, 60);
+async function jumpPresetGlobal(jump, match) {
+    const pm = getOpenAIPresetManager();
+    const current = pm?.getSelectedPresetName?.();
+    if (jump.preset === current && (current != null || jump.type === 'preset')) return jumpPreset(jump, match);
+    const preset = pm?.getCompletionPresetByName?.(jump.preset);
+    const target = findMatchingPrompt(Array.isArray(preset?.prompts) ? preset.prompts : [], jump, match);
+    return showTextViewer({
+        title: jump.name || jump.identifier || jump.title, source: jump.preset, text: target?.content, match,
+        onEdit: () => switchPresetThenJump(jump, match),
+    });
 }
 
 // 询问是否保存当前预设 → 切换 → 定位（真正会改动当前预设的路径）
-async function switchPresetThenJump(jump) {
-    const c = ctx();
+async function switchPresetThenJump(jump, match) {
     const pm = getOpenAIPresetManager();
     if (!pm) { kwToast('未找到预设管理器', 'warning'); return; }
     const curName = (typeof pm.getSelectedPresetName === 'function') ? pm.getSelectedPresetName() : null;
-    if (jump.preset === curName) { return jumpPreset(jump.identifier, jump.name); }
+    if (jump.preset === curName) return jumpPreset(jump, match);
 
     let choice = null;
     try {
         const msg = `切换到预设「<b>${esc(jump.preset)}</b>」才能在编辑器中打开这条。<br><br>`
             + `当前预设「<b>${esc(curName || '未知')}</b>」<b>未保存的修改将会丢失</b>。要先保存吗？`;
-        choice = await kwThemedConfirm(msg, [
+        choice = await kwThemedConfirm('切换预设', msg, [
             { text: '取消', value: 0 },
             { text: '不保存，直接切换', value: 1 },
             { text: '保存当前并切换', value: 2, primary: true },
@@ -1482,9 +1776,11 @@ async function switchPresetThenJump(jump) {
         if (val === undefined || val === null) { kwToast('未找到目标预设', 'warning'); return; }
         await pm.selectPreset(val);
     } catch (e) { console.warn(`[${EXT_ID}] 切换预设失败`, e); kwToast('切换预设失败', 'warning'); return; }
-    await waitFor(() => (typeof pm.getSelectedPresetName === 'function' && pm.getSelectedPresetName() === jump.preset), 6000);
-    await new Promise(r => setTimeout(r, 300));
-    return jumpPreset(jump.identifier, jump.name);
+    if (!await waitFor(() => pm.getSelectedPresetName?.() === jump.preset, 6000)) {
+        kwToast('未能切换到目标预设', 'warning');
+        return;
+    }
+    return jumpPreset(jump, match);
 }
 
 const CHAR_MAIN_FIELDS = { description: '#description_textarea', first_mes: '#firstmessage_textarea' };
@@ -1497,77 +1793,57 @@ const CHAR_ADV_FIELDS = {
     post_history: '#post_history_instructions_textarea, #post_history_instructions',
 };
 
-// 在文本框内定位到第一处匹配：选中并滚动到那一行
-function locateInField(el, query, opts) {
-    if (!el || !query) return;
-    try {
-        const text = (el.value != null) ? el.value : '';
-        let idx = -1, len = query.length;
-        try {
-            const re = buildRegex(query, opts || {});
-            re.lastIndex = 0;
-            const m = re.exec(text);
-            if (m) { idx = m.index; len = m[0].length || query.length; }
-        } catch (e) { idx = -1; }
-        if (idx < 0) {
-            const cs = opts && opts.caseSensitive;
-            const hay = cs ? text : text.toLowerCase();
-            const needle = cs ? query : query.toLowerCase();
-            idx = hay.indexOf(needle);
-            len = query.length;
-        }
-        if (idx < 0) return;
-        el.focus();
-        try { el.setSelectionRange(idx, idx + len); } catch (e) { /* ignore */ }
-        const line = text.slice(0, idx).split('\n').length - 1;
-        const style = getComputedStyle(el);
-        let lh = parseFloat(style.lineHeight);
-        if (!lh || isNaN(lh)) lh = (parseFloat(style.fontSize) || 14) * 1.4;
-        el.scrollTop = Math.max(0, line * lh - el.clientHeight / 2);
-    } catch (e) { console.warn(`[${EXT_ID}] 字段内定位失败`, e); }
-}
-
-async function jumpChar(field) {
-    const $ = window.jQuery;
-    // 主面板字段（描述 / 开场白）——必要时先打开右侧角色面板
-    if (CHAR_MAIN_FIELDS[field]) {
-        let el = document.querySelector(CHAR_MAIN_FIELDS[field]);
-        if (!el || el.offsetParent === null) {
-            const icon = document.getElementById('rightNavDrawerIcon');
-            if (icon && $ && !$('#right-nav-panel').is(':visible')) icon.click();
-            el = await waitFor(() => {
-                const e = document.querySelector(CHAR_MAIN_FIELDS[field]);
-                return (e && e.offsetParent !== null) ? e : null;
-            }, 3000);
-        }
-        if (el) {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            flash(el);
-            locateInField(el, kwLastQuery, kwLastOpts);
-            return;
-        }
-        kwToast('请在角色面板中查看该字段', 'info');
-        return;
+function expandFieldDrawers(field) {
+    const drawers = [];
+    for (let el = field?.closest('.inline-drawer-content'); el; el = el.parentElement?.closest('.inline-drawer-content')) drawers.unshift(el);
+    for (const content of drawers) {
+        if (getComputedStyle(content).display !== 'none') continue;
+        content.parentElement.querySelector(':scope > .inline-drawer-toggle, :scope > .inline-drawer-header .inline-drawer-toggle')?.click();
     }
-    // 高级定义弹窗字段
-    const selector = CHAR_ADV_FIELDS[field];
-    if (!selector) { kwToast('请在角色卡中查看该字段', 'info'); return; }
-    if ($ && !$('#character_popup').hasClass('open')) $('#advanced_div').trigger('click');
-    const el = await waitFor(() => {
-        const e = document.querySelector(selector);
-        return (e && e.offsetParent !== null) ? e : null;
-    }, 3000);
-    if (!el) { kwToast('已打开角色高级定义，请查找该字段', 'info'); return; }
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    flash(el);
-    locateInField(el, kwLastQuery, kwLastOpts);
 }
 
-async function showRegexReplacementViewer(target) {
+async function jumpChar(jump, match) {
+    const { avatar, field, index, title } = jump;
+    const c = ctx();
+    const ch = c.characters?.find(ch => ch?.avatar === avatar);
+    const item = characterToItems(ch).find(item => item.jump.field === field && item.jump.index === index);
+    const preview = () => showTextViewer({ title, source: '角色卡字段', text: item?.content, match });
+    if (!item || avatar !== getChatLocation(c).avatar || c.groupId) return preview();
+    const main = CHAR_MAIN_FIELDS[field] || field === 'altgreet';
+    const card = document.getElementById('avatar_url_pole');
+    if (card && card.value !== avatar) await c.selectCharacterById?.(c.characterId);
+    if (card && card.value !== avatar) return preview();
+    if (main) {
+        const drawer = document.getElementById('right-nav-panel');
+        if (!isVisible(drawer)) document.getElementById('rightNavDrawerIcon')?.click();
+        if (!isVisible(document.querySelector('#character_name_pole'))) {
+            await c.selectCharacterById?.(c.characterId);
+        }
+        if (isVisible(document.getElementById('creators_note_desc_hidden'))) {
+            document.getElementById('spoiler_free_desc_button')?.click();
+        }
+        if (field === 'altgreet') document.querySelector('.open_alternate_greetings')?.click();
+    } else if (!isVisible(document.getElementById('character_popup'))) {
+        document.getElementById('advanced_div')?.click();
+    }
+    const selector = field === 'altgreet'
+        ? `dialog[open] .alternate_greeting[data-index="${index}"] .alternate_greeting_text`
+        : CHAR_MAIN_FIELDS[field] || CHAR_ADV_FIELDS[field];
+    if (!selector) return preview();
+    expandFieldDrawers(document.querySelector(selector));
+    const el = await waitFor(() => {
+        const field = document.querySelector(selector);
+        return isVisible(field) && !window.jQuery(field).parents('.inline-drawer-content:animated').length ? field : null;
+    });
+    if (!el || getChatLocation().avatar !== avatar) return preview();
+    revealMatchInField(el, match);
+}
+
+function showRegexReplacementViewer({ title, target }, match) {
     try {
         const script = regexStore.readTarget(target);
-        const title = `${REGEX_SRC_LABEL[target.regexScope]} · ${target.ownerLabel} · ${target.title}`;
-        await kwThemedConfirm(`<div class="kwregex-view-title">${esc(title)}</div><pre class="kwregex-view-content">${esc(script.replaceString) || '（空内容）'}</pre><small>只读查看。请在搜索面板中使用「查找可替换项」批量修改。</small>`, [{ text: '关闭', value: false }]);
+        const source = `${REGEX_SRC_LABEL[target.regexScope]} · ${target.ownerLabel} · 替换为`;
+        return showTextViewer({ title, source, text: script.replaceString, match });
     } catch (error) { kwToast(error.message || '正则来源已变化，请重新搜索。', 'warning'); }
 }
 
@@ -1577,14 +1853,22 @@ function buildPanel(prefill) {
     const panel = tmp.firstElementChild;
     const input = panel.querySelector('.kws-input');
     panel.querySelector('.kws-go').addEventListener('click', () => doSearch(panel));
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doSearch(panel); } });
-    // 结果点击跳转（事件委托）
-    panel.querySelector('.kwsearch-results').addEventListener('click', (e) => {
+    input.addEventListener('input', () => syncQueryControls(panel));
+    input.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); doSearch(panel); }
+    });
+    panel.querySelector('.kws-query-clear').addEventListener('click', () => clearQuery(panel));
+    // 结果支持点击或按 Enter / 空格跳转。
+    const results = panel.querySelector('.kwsearch-results');
+    const openResult = e => {
         const item = e.target.closest('.kwsearch-item[data-jump]');
         if (!item) return;
-        const jumps = panel._kwJumps || [];
-        const jump = jumps[Number(item.dataset.jump)];
-        if (jump) jumpTo(jump, panel);
+        const jump = panel._kwJumps?.[Number(item.dataset.jump)];
+        if (jump) { e.preventDefault(); jumpTo(jump, panel); }
+    };
+    results.addEventListener('click', openResult);
+    results.addEventListener('keydown', e => {
+        if (!e.repeat && (e.key === 'Enter' || e.key === ' ')) openResult(e);
     });
     // 历史记录点击（事件委托）
     panel.querySelector('.kwsearch-history').addEventListener('click', (e) => {
@@ -1596,110 +1880,91 @@ function buildPanel(prefill) {
             return;
         }
         if (e.target.closest('.kws-hist-clear')) { clearHistory(); renderHistory(panel); return; }
-        const chip = e.target.closest('.kws-hist-chip');
-        if (chip) { input.value = chip.dataset.q; doSearch(panel); }
+        const chip = e.target.closest('.kws-hist-q')?.closest('.kws-hist-chip');
+        if (chip) {
+            input.value = chip.dataset.q;
+            syncQueryControls(panel);
+            doSearch(panel);
+        }
     });
 
     // 恢复上次搜索界面
     const last = getLastState();
     if (last) applyScopes(panel, last.scopes, last.opts);
-    // 若全局范围被勾选过，自动展开全局行
-    const gRow = panel.querySelector('.kwsearch-global');
-    const gToggle = panel.querySelector('.kws-more-scopes');
-    if (gRow && panel.querySelector('.kwsearch-global [data-scope]:checked')) {
-        gRow.hidden = false;
-        if (gToggle) gToggle.classList.add('on');
-    }
-    const regexRow = panel.querySelector('.kwsearch-regex-scopes');
-    const regexToggle = panel.querySelector('.kws-more-regex');
-    const syncRegexToggle = () => {
-        regexToggle.classList.toggle('on', !regexRow.hidden);
-        regexToggle.setAttribute('aria-expanded', String(!regexRow.hidden));
+    const more = panel.querySelector('.kwsearch-more-scopes');
+    const moreToggle = panel.querySelector('.kws-more-scopes');
+    const moreCount = panel.querySelector('.kws-scope-count');
+    const syncScopeCount = () => {
+        const count = more.querySelectorAll('[data-scope]:checked:not(:disabled)').length;
+        moreCount.hidden = count === 0;
+        moreCount.textContent = `${count}`;
+        moreToggle.setAttribute('aria-label', count ? `更多范围，已选 ${count} 项` : '更多范围');
     };
-    if (regexRow.querySelector('[data-scope]:checked')) regexRow.hidden = false;
-    regexToggle.addEventListener('click', () => { regexRow.hidden = !regexRow.hidden; syncRegexToggle(); });
-    syncRegexToggle();
+    bindDisclosure(moreToggle, more);
+    more.addEventListener('change', syncScopeCount);
+    syncScopeCount();
     regexStore.availability().then(available => {
         for (const definition of REGEX_SCOPES) {
-            const cb = regexRow.querySelector(`[data-scope="${definition.key}"]`);
+            const cb = more.querySelector(`[data-scope="${definition.key}"]`);
             if (!available[definition.key]) {
                 cb.checked = false; cb.disabled = true;
                 cb.closest('label').title = '此酒馆版本缺少该来源的安全读写接口';
             }
         }
+        syncScopeCount();
     }).catch(() => {});
-    if (prefill) {
-        input.value = prefill;
-    } else if (kwLastQuery) {
-        input.value = kwLastQuery;
-    } else if (last && last.query) {
-        input.value = last.query;
-    }
+    input.value = prefill || last?.query || '';
+    syncQueryControls(panel);
     renderHistory(panel);
-    if (!prefill && kwLastGroups) {
-        renderResults(panel, kwLastGroups, kwLastQuery);
-    }
+    if (!prefill && kwLastResult) renderResults(panel, kwLastResult);
 
-    // 配色色卡切换
-    panel.querySelectorAll('.kws-dot').forEach(d => {
-        d.addEventListener('click', () => { setTheme(d.dataset.t); applyTheme(panel, d.dataset.t); });
-    });
-    applyTheme(panel, getTheme());
-
-    // 关闭按钮
-    panel.querySelector('.kws-close').addEventListener('click', () => {
-        const dlg = panel.closest('dialog');
-        const btn = dlg && (dlg.querySelector('.popup-button-ok') || dlg.querySelector('.popup-button-close'));
-        if (btn) btn.click();
-        else if (panel.closest('.kwsearch-modal')) panel.closest('.kwsearch-modal').remove();
+    // 日夜模式切换不重建界面，保留搜索结果、滚动位置和输入。
+    applyColorMode(panel, getColorMode());
+    panel.querySelector('.kws-mode').addEventListener('click', () => {
+        setColorMode(nextColorMode(panel.dataset.mode).id);
     });
 
-    // 正则说明 ? 开关
-    const help = panel.querySelector('.kws-help');
-    const helpbox = panel.querySelector('.kwsearch-helpbox');
-    help.addEventListener('click', () => { helpbox.hidden = !helpbox.hidden; });
+    panel.querySelector('.kws-close').addEventListener('click', () => closePanel(panel));
 
-    // 查找替换
-    const repToggle = panel.querySelector('.kws-replace-toggle');
-    const repRow = panel.querySelector('.kwsearch-replace');
-    repToggle.addEventListener('click', () => {
-        repRow.hidden = !repRow.hidden;
-        repToggle.classList.toggle('on', !repRow.hidden);
-        if (!repRow.hidden) { const r = panel.querySelector('.kws-replace'); if (r) r.focus(); }
+    bindDisclosure(panel.querySelector('.kws-help'), panel.querySelector('.kwsearch-helpbox'));
+    bindDisclosure(panel.querySelector('.kws-replace-toggle'), panel.querySelector('.kwsearch-replace'), open => {
+        if (open) {
+            const field = panel.querySelector('.kws-replace');
+            revealInWorkspace(field, 24);
+            if (window.matchMedia('(pointer: fine)').matches) field.focus({ preventScroll: true });
+        }
     });
     panel.querySelector('.kws-replace-go').addEventListener('click', () => startReplaceFlow(panel));
-
-    // 全局范围展开/收起
-    const moreScopes = panel.querySelector('.kws-more-scopes');
-    const globalRow = panel.querySelector('.kwsearch-global');
-    if (moreScopes && globalRow) {
-        moreScopes.addEventListener('click', () => {
-            globalRow.hidden = !globalRow.hidden;
-            moreScopes.classList.toggle('on', !globalRow.hidden);
-        });
-    }
+    panel.querySelector('.kws-replace').addEventListener('keydown', e => {
+        if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); startReplaceFlow(panel); }
+    });
 
     // 指定世界书：勾选后显示下拉、填充书名
-    const worldOneCb = panel.querySelector('[data-scope="worldOne"]');
+    const worldAll = panel.querySelector('[data-scope="world"]');
+    const worldOne = panel.querySelector('[data-scope="worldOne"]');
     const worldPickRow = panel.querySelector('.kwsearch-worldpick');
     const worldPick = panel.querySelector('.kws-world-pick');
     const populateWorldPick = () => {
-        if (!worldPick) return;
         const names = getAllWorldNames();
-        const prev = worldPick.value;
+        const prev = worldPick.value || last?.scopes?.worldOneBook;
         worldPick.innerHTML = names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
         const cur = getCurrentWorldBookName();
         if (prev && names.includes(prev)) worldPick.value = prev;
         else if (cur && names.includes(cur)) worldPick.value = cur;
     };
-    if (worldOneCb && worldPickRow) {
-        const syncWorldPick = () => {
-            worldPickRow.hidden = !worldOneCb.checked;
-            if (worldOneCb.checked) populateWorldPick();
-        };
-        worldOneCb.addEventListener('change', syncWorldPick);
+    const syncWorldPick = () => {
+        worldPickRow.hidden = !worldOne.checked;
+        if (worldOne.checked) {
+            worldAll.checked = false;
+            populateWorldPick();
+        }
+    };
+    worldOne.addEventListener('change', syncWorldPick);
+    worldAll.addEventListener('change', () => {
+        if (worldAll.checked) worldOne.checked = false;
         syncWorldPick();
-    }
+    });
+    syncWorldPick();
 
     // 分类标签卡筛选
     panel.querySelector('.kwsearch-tabs').addEventListener('click', (e) => {
@@ -1710,38 +1975,63 @@ function buildPanel(prefill) {
     return panel;
 }
 
-// 兜底浮层（仅当酒馆没有原生弹窗 API 时使用）
-function showFallback(panel) {
-    const overlay = document.createElement('div');
-    overlay.className = 'kwsearch-modal';
-    overlay.style.display = 'flex';
-    const box = document.createElement('div');
-    box.className = 'kwsearch-box';
-    box.appendChild(panel);
-    overlay.appendChild(box);
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove(); });
-    document.body.appendChild(overlay);
-}
-
-async function openModal(prefill) {
-    const c = ctx();
-    const panel = buildPanel(prefill);
-    if (typeof c.callGenericPopup === 'function' && c.POPUP_TYPE) {
-        const promise = c.callGenericPopup(panel, c.POPUP_TYPE.TEXT, '', {
-            large: true,
-            wide: true,
-            allowVerticalScrolling: true,
-            okButton: '关闭',
-            cancelButton: false,
-        });
-        setTimeout(() => {
-            try { panel.querySelector('.kws-input').focus(); } catch (e) { /* ignore */ }
-            if (prefill) doSearch(panel);
-        }, 50);
-        await promise;
-    } else {
-        showFallback(panel);
-        if (prefill) doSearch(panel);
+function openSearchWindow(prefill) {
+    if (!kwSearchWindow) {
+        const panel = buildPanel(prefill);
+        const movement = mountFloatingPanel(panel);
+        const ball = document.createElement('button');
+        ball.type = 'button';
+        ball.className = 'kwsearch-ball';
+        ball.title = '恢复关键词搜索（可拖动）';
+        ball.setAttribute('aria-label', '恢复关键词搜索');
+        ball.innerHTML = SEARCH_ICON;
+        const ballMovement = positionFloatingWindow(ball, ball, ({ left, top, width }, w) => ({
+            x: left + width - w - 16,
+            y: top + 120,
+        }));
+        const minimizeButton = panel.querySelector('.kws-minimize');
+        const input = panel.querySelector('.kws-input');
+        const restore = () => {
+            clearJumpHighlight();
+            if (kwViewer) closePanel(kwViewer);
+            ballMovement.endDrag();
+            ball.remove();
+            panel.hidden = false;
+            movement.sync();
+            const focus = window.matchMedia('(pointer: coarse)').matches ? minimizeButton : input;
+            focus.focus({ preventScroll: true });
+        };
+        const minimize = (focusBall = true) => {
+            if (panel.hidden) return;
+            movement.endDrag();
+            panel.hidden = true;
+            ball.dataset.mode = panel.dataset.mode;
+            document.body.append(ball);
+            ballMovement.sync();
+            if (focusBall) ball.focus({ preventScroll: true });
+        };
+        const close = () => {
+            clearJumpHighlight();
+            if (kwViewer) closePanel(kwViewer);
+            movement.dispose();
+            ballMovement.dispose();
+            kwFloatingWindows.delete(panel);
+            panel.remove();
+            ball.remove();
+            kwSearchWindow = null;
+        };
+        minimizeButton.addEventListener('click', () => minimize());
+        ball.addEventListener('click', restore);
+        ball.addEventListener('keydown', event => closeOnEscape(event, close));
+        kwSearchWindow = { panel, restore, minimize, close };
+    }
+    const { panel, restore } = kwSearchWindow;
+    restore();
+    if (prefill) {
+        if (panel._kwReplacing) return;
+        panel._kwTask = null;
+        panel.querySelector('.kws-input').value = prefill;
+        doSearch(panel);
     }
 }
 
@@ -1753,8 +2043,8 @@ function addLauncher() {
     item.id = 'kwsearch-launcher';
     item.className = 'list-group-item flex-container flexGap5 interactable';
     item.tabIndex = 0;
-    item.innerHTML = `<div class="fa-fw fa-solid fa-magnifying-glass extensionsMenuExtensionButton"></div><span>关键词搜索</span>`;
-    item.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openModal(); });
+    item.innerHTML = `<div class="extensionsMenuExtensionButton">${SEARCH_ICON}</div><span>关键词搜索</span>`;
+    item.addEventListener('click', () => openSearchWindow());
     menu.appendChild(item);
 }
 
@@ -1766,7 +2056,7 @@ function registerSlash() {
         if (c.SlashCommandParser && c.SlashCommand && typeof c.SlashCommand.fromProps === 'function') {
             c.SlashCommandParser.addCommandObject(c.SlashCommand.fromProps({
                 name: 'kwsearch',
-                callback: (_args, value) => { openModal(value ? `${value}`.trim() : ''); return ''; },
+                callback: (_args, value) => { openSearchWindow(value ? `${value}`.trim() : ''); return ''; },
                 helpString: '打开关键词搜索面板，可附带关键词',
             }));
             return;
@@ -1777,7 +2067,7 @@ function registerSlash() {
     // 旧版兜底
     try {
         if (typeof c.registerSlashCommand === 'function') {
-            c.registerSlashCommand('kwsearch', (_, value) => { openModal(value ? `${value}`.trim() : ''); return ''; }, [], '打开关键词搜索面板', true, true);
+            c.registerSlashCommand('kwsearch', (_, value) => { openSearchWindow(value ? `${value}`.trim() : ''); return ''; }, [], '打开关键词搜索面板', true, true);
         }
     } catch (e) {
         console.warn(`[${EXT_ID}] 旧版斜杠命令注册失败`, e);

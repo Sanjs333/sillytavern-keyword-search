@@ -579,18 +579,20 @@ const PANEL_HTML = `
         </div>
       </div>
       <div class="kwsearch-more-scopes" hidden>
-        <div class="kwregex-heading"><span>全局搜索</span><span class="kwsearch-hint">角色与聊天需扫描磁盘</span></div>
-        <div class="kwsearch-scopes">
-          <label><input type="checkbox" data-scope="presetAll"> 全部预设</label>
-          <label><input type="checkbox" data-scope="charAll"> 全部角色卡</label>
-          <label><input type="checkbox" data-scope="chatAll"> 全部聊天</label>
-        </div>
-        <section class="kwsearch-regex-scopes" aria-label="正则脚本搜索范围">
-          <div class="kwregex-heading"><span>正则脚本</span><span class="kwsearch-hint">仅搜索「替换为」内容</span></div>
-          <div class="kwregex-options">
-            <label class="kwregex-option"><input type="checkbox" data-scope="regexGlobal"><span><b>全局</b><small>全局脚本</small></span></label>
-            <label class="kwregex-option"><input type="checkbox" data-scope="regexPreset"><span><b>预设</b><small>当前预设绑定</small></span></label>
-            <label class="kwregex-option"><input type="checkbox" data-scope="regexCharacter"><span><b>角色卡</b><small>当前角色绑定</small></span></label>
+        <section class="kwsearch-scope-group" aria-label="全局搜索">
+          <div class="kwsearch-scope-head"><span class="kwsearch-section-title">全局搜索</span><span class="kwsearch-hint">角色与聊天需扫描磁盘</span></div>
+          <div class="kwsearch-scopes">
+            <label><input type="checkbox" data-scope="presetAll"> 全部预设</label>
+            <label><input type="checkbox" data-scope="charAll"> 全部角色卡</label>
+            <label><input type="checkbox" data-scope="chatAll"> 全部聊天</label>
+          </div>
+        </section>
+        <section class="kwsearch-scope-group" aria-label="正则脚本搜索范围">
+          <div class="kwsearch-scope-head"><span class="kwsearch-section-title">正则脚本</span><span class="kwsearch-hint">仅搜索「替换为」内容</span></div>
+          <div class="kwsearch-scopes">
+            <label><input type="checkbox" data-scope="regexGlobal"> 全局脚本</label>
+            <label><input type="checkbox" data-scope="regexPreset"> 当前预设</label>
+            <label><input type="checkbox" data-scope="regexCharacter"> 当前角色卡</label>
           </div>
         </section>
       </div>
